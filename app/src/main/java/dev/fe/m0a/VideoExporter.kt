@@ -145,7 +145,8 @@ class VideoExporter(private val context: Context) {
             // material) — capturado ANTES da comparação de qualidade
             seekCount = layers.sumOf { it.seekCount }
             android.util.Log.i("VideoExporter", "export stats: frames=$framesEncoded " +
-                "seeks=$seekCount " + layers.joinToString {
+                "seeks=$seekCount muxerTrack=${session.track}/${session.started} " +
+                layers.joinToString {
                     "L${it.slot}(durMs=${it.durationNanos / 1_000_000}," +
                         "del=${it.framesDelivered},drop=${it.framesDropped}," +
                         "lastPtsMs=${it.lastPtsNanos / 1_000_000}," +
@@ -409,7 +410,11 @@ class VideoExporter(private val context: Context) {
                     vTrack = i; fmt = f; break
                 }
             }
-            if (vTrack < 0 || fmt == null) return null
+            if (vTrack < 0 || fmt == null) {
+                android.util.Log.w("VideoExporter",
+                    "decodeFrameAt(${path.name}): sem track de vídeo")
+                return null
+            }
             val w = fmt.getInteger(MediaFormat.KEY_WIDTH)
             val h = fmt.getInteger(MediaFormat.KEY_HEIGHT)
             ex.selectTrack(vTrack)

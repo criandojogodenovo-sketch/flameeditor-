@@ -232,8 +232,12 @@ class VideoLayer(
                     inputDone = true
                     inputEosSeen = true
                 } else {
-                    val pts = ex.sampleTime * 1000L
-                    c.queueInputBuffer(inIdx, 0, size, pts, 0)
+                    // ronda 2.1: queueInputBuffer recebe o PTS em
+                    // MICROSEGUNDOS (ex.sampleTime já está em µs). Passar
+                    // sampleTime*1000 (ns) inflava os PTS 1000x — o frame 1
+                    // aparecia com PTS de 33 s e o retido nunca era entregue
+                    // (del=1/held=true para sempre; run 52021465592).
+                    c.queueInputBuffer(inIdx, 0, size, ex.sampleTime, 0)
                     ex.advance()
                 }
             }
