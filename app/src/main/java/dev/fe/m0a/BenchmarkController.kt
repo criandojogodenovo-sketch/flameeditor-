@@ -231,7 +231,17 @@ class BenchmarkController(private val activity: Activity) {
                         for (layer in layers) {
                             if (!layer.isActive) continue
                             val target = t + layer.clip.sourceInNanos
+                            // M0-A.1 ronda 2.1: esperar que o(s) frame(s)
+                            // entregue(s) CHEGUE(M) à BufferQueue antes do
+                            // updateTexImage/desenhar (senão o draw mostra o
+                            // frame anterior ainda em trânsito).
+                            val arrBase = layer.frameSurface.framesArrived
+                            val delivered = layer.framesDelivered
                             layer.decodeUntilLooped(target)
+                            if (layer.framesDelivered > delivered) {
+                                layer.frameSurface.awaitArrivals(
+                                    arrBase + (layer.framesDelivered - delivered), 500L)
+                            }
                             r.drawLayer(layer, layer.clip.opacity, layer.clip.transform)
                         }
                         egl!!.swapBuffers(eglSurface!!)

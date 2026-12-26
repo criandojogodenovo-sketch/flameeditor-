@@ -56,7 +56,7 @@ class M0A1RenderInstrumentedTest {
         fun gerarMedia() {
             val ctx = InstrumentationRegistry.getInstrumentation().targetContext
             paths = TestMedia.videos(ctx)
-            assertEquals(4, paths.size)
+            assertEquals(5, paths.size)
         }
     }
 
@@ -109,6 +109,51 @@ class M0A1RenderInstrumentedTest {
         }
         val mean = sum / n
         return Pair(mean, kotlin.math.sqrt((sum2 / n) - mean * mean))
+    }
+
+    /** Média (r,g,b) no CENTRO da banda central (onde está a cor do índice). */
+    private fun rgbaBandBCenter(rgba: IntArray, w: Int, h: Int): IntArray {
+        val cx = w / 2; val cy = h / 2
+        var r = 0; var g = 0; var b = 0; var n = 0
+        for (dy in -6..6 step 3) for (dx in -6..6 step 3) {
+            val x = cx + dx; val y = cy + dy
+            if (x < 0 || y < 0 || x >= w || y >= h) continue
+            val k = (y * w + x) * 4
+            r += rgba[k]; g += rgba[k + 1]; b += rgba[k + 2]; n++
+        }
+        return intArrayOf(r / n, g / n, b / n)
+    }
+
+    /** Índice de frame codificado na cor de um RGBA (banda central). -1 se ilegível. */
+    private fun frameIndexFromRgba(rgba: IntArray, w: Int, h: Int): Int {
+        val c = rgbaBandBCenter(rgba, w, h)
+        return TestMedia.decodeFrameIndex(c[0], c[1], c[2])
+    }
+
+    /** Índice de frame codificado na cor de um bitmap (banda central). -1 se ilegível. */
+    private fun frameIndexFromBitmap(bm: Bitmap): Int {
+        val cx = bm.width / 2; val cy = bm.height / 2
+        var r = 0; var g = 0; var b = 0; var n = 0
+        for (dy in -6..6 step 3) for (dx in -6..6 step 3) {
+            val x = cx + dx; val y = cy + dy
+            if (x < 0 || y < 0 || x >= bm.width || y >= bm.height) continue
+            val p = bm.getPixel(x, y)
+            r += (p shr 16) and 0xFF; g += (p shr 8) and 0xFF; b += p and 0xFF; n++
+        }
+        return TestMedia.decodeFrameIndex(r / n, g / n, b / n)
+    }
+
+    /** Grafo de UMA camada com transform identidade (fps do timeline 30). */
+    private fun singleLayerGraph(path: String, seconds: Int): RenderGraph {
+        val clip = Clip(
+            id = "solo", mediaPath = path, kind = ClipKind.VIDEO,
+            sourceInNanos = 0, sourceOutNanos = seconds * 1_000_000_000L,
+            timelineInNanos = 0, opacity = 1f, transform = Transform2D(),
+            trackIndex = 0, zOrder = 0)
+        return RenderGraph(
+            nodes = listOf(RenderNode(clip, 0)),
+            edges = listOf(RenderEdge(0, -1, 1f, Transform2D())),
+            outputWidth = 960, outputHeight = 540, targetFps = 30)
     }
 
     private fun buildLayer(i: Int, path: String, sourceOutNanos: Long): VideoLayer {
@@ -322,5 +367,123 @@ class M0A1RenderInstrumentedTest {
         assertNotNull("índice de proxies ilegível", idx)
         assertEquals("registo ausente no índice", rec.spec.proxyPath,
             idx!!.find(src)?.spec?.proxyPath)
+    }
+
+    // ---------------------------------------------- prova 6: instante no PREVIEW
+    /**
+     * O preview tem de mostrar o frame correspondente ao instante. O clock
+     * do preview é de parede (o instante absoluto de play() não é observável
+     * pelo teste), logo verifica-se o AVANÇO: duas capturas PixelCopy
+     * separadas por Δ medido têm de avançar ~Δ*fps frames. Usa o material
+     * de 12,5 fps (frame de 80 ms) para que a incerteza da captura (~200 ms)
+     * seja < 3 frames.
+     */
+    @Test
+    fun prova6_previewFrameCorrespondeAoInstante() {
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            val deadline = System.currentTimeMillis() + 20_000L
+            var sv: SurfaceView? = null
+            while (System.currentTimeMillis() < deadline) {
+                val s = previewRefForBenchmark
+                if (s != null && s.holder.surface.isValid && s.width > 0) { sv = s; break }
+                Thread.sleep(100)
+            }
+            assertNotNull("SurfaceView do preview nunca ficou válido", sv)
+            val surfaceView = sv!!
+
+            // benchmark de UMA camada com o vídeo de 12,5 fps
+            scenario.onActivity { act ->
+                act.benchmarkCtl.startWith(listOf(paths[4]), surfaceView, seconds = 25)
+            }
+            // esperar RUNNING (posição do material ainda na 1ª passagem)
+            val runDeadline = System.currentTimeMillis() + 30_000L
+            var running = false
+            while (System.currentTimeMillis() < runDeadline) {
+                scenario.onActivity { act ->
+                    running = act.benchmarkCtl.live.value.state == RunState.RUNNING
+                }
+                if (running) break
+                Thread.sleep(200)
+            }
+            assertTrue("benchmark nunca entrou em RUNNING", running)
+            Thread.sleep(700)   // posição ~1-2 s do material (10 s)
+
+            val bm1 = pixelCopy(surfaceView)
+            assertNotNull("PixelCopy #1 falhou", bm1)
+            val i1 = frameIndexFromBitmap(bm1!!)
+            assertTrue("frame #1 do preview ilegível (i=$i1)", i1 >= 0)
+
+            Thread.sleep(4_000)
+            val bm2 = pixelCopy(surfaceView)
+            assertNotNull("PixelCopy #2 falhou", bm2)
+            val i2 = frameIndexFromBitmap(bm2!!)
+            assertTrue("frame #2 do preview ilegível (i=$i2)", i2 >= 0)
+
+            // avanço observado vs esperado para Δ≈4 s @12,5 fps (~50 frames)
+            val advance = i2 - i1
+            assertTrue("preview não avança (i1=$i1 i2=$i2)", advance > 0)
+            val minExpected = 46   // 4 s - incerteza de captura (~200 ms)
+            val maxExpected = 54   // 4 s + incerteza de captura
+            assertTrue("avanço do preview $advance fora de [$minExpected,$maxExpected] " +
+                "para Δ=4s @12,5fps (i1=$i1 i2=$i2) — o frame mostrado não " +
+                "corresponde ao instante", advance in minExpected..maxExpected)
+
+            scenario.onActivity { it.benchmarkCtl.stop() }
+        } finally {
+            scenario.close()
+        }
+    }
+
+    // ---------------------------------------------- prova 7: instante no EXPORT
+    /**
+     * O export (30 fps de timeline) tem de mostrar, em cada instante t, o
+     * frame do material com PTS <= t (regra estrita):
+     *  - material 30 fps: frame floor(t*30) mod 300;
+     *  - material 12,5 fps: frame floor(t*12,5) mod 125 (repetição de frame
+     *    durante 80 ms — verifica fps < timeline);
+     *  - composição de 15 s com material de 10 s: UMA passagem do ciclo ->
+     *    exactamente 1 seek+flush por camada (sem seeks repetidos).
+     */
+    @Test
+    fun prova7_exportFrameCorrespondeAoInstante_30e12_5fps() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val exporter = VideoExporter(ctx)
+        // instantes sobre a grelha de 30 fps (k/30 s exactos)
+        val instants = longArrayOf(15L, 150L, 360L, 448L)   // 0,5 s / 5 s / 12 s / 14,93 s
+
+        // ---- material 30 fps (v0): frame esperado = k mod 300
+        val out30 = File(ctx.cacheDir, "test_export_acc30.mp4")
+        if (out30.exists()) out30.delete()
+        val res30 = exporter.export(singleLayerGraph(paths[0], 15), out30)
+        assertEquals("frames codificados (15s@30)", 450L, res30.framesEncoded)
+        assertEquals("seeks por ciclo (esperado exactamente 1 — mais = " +
+            "seek/flush repetidos no decodeUntilLooped)", 1L, res30.seekCount)
+        for (k in instants) {
+            val t = k * 1_000_000_000L / 30
+            val f = exporter.decodeFrameAt(out30, t)
+            assertNotNull("frame @k=$k não descodificado", f)
+            val i = frameIndexFromRgba(f!!.first, f.second, f.third)
+            assertTrue("frame @k=$k ilegível (cor fora da grelha)", i >= 0)
+            assertEquals("frame mostrado @k=$k não corresponde ao instante",
+                k % 300L, i.toLong())
+        }
+
+        // ---- material 12,5 fps (v4): frame esperado = floor(k*5/12) mod 125
+        val out125 = File(ctx.cacheDir, "test_export_acc125.mp4")
+        if (out125.exists()) out125.delete()
+        val res125 = exporter.export(singleLayerGraph(paths[4], 15), out125)
+        assertEquals("frames codificados 12,5fps (15s@30)", 450L, res125.framesEncoded)
+        assertEquals("seeks por ciclo (esperado exactamente 1)", 1L, res125.seekCount)
+        for (k in instants) {
+            val t = k * 1_000_000_000L / 30
+            val f = exporter.decodeFrameAt(out125, t)
+            assertNotNull("frame 12,5fps @k=$k não descodificado", f)
+            val i = frameIndexFromRgba(f!!.first, f.second, f.third)
+            assertTrue("frame 12,5fps @k=$k ilegível", i >= 0)
+            val expected = (k * 5L / 12L) % 125L
+            assertEquals("frame 12,5fps mostrado @k=$k não corresponde ao instante",
+                expected, i.toLong())
+        }
     }
 }

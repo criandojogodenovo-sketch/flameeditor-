@@ -38,6 +38,8 @@ class VideoExporter(private val context: Context) {
         val quality: Quality.Result?,
         val qualityDetail: String,
         val outputFileBytes: Long,
+        /** Seeks (seek+flush) executados pelas camadas durante o encode. */
+        val seekCount: Long,
     )
 
     /**
@@ -81,6 +83,7 @@ class VideoExporter(private val context: Context) {
         var encodeError: String? = null
         var quality: Quality.Result? = null
         var qualityDetail = ""
+        var seekCount = 0L
 
         try {
             egl = EglCore()
@@ -106,7 +109,11 @@ class VideoExporter(private val context: Context) {
                     "export: 0 camadas activas — nenhum decoder entregou frames")
             }
 
-            // 4) compor frame a frame (sem clock de muro — off-line)
+            // 4) compor frame a frame (sem clock de muro — off-line).
+            // Em CADA instante: descodificar até ao instante t e ESPERAR que
+            // o(s) frame(s) entregue(s) CHEGUE(M) à BufferQueue
+            // (onFrameAvailable) antes do updateTexImage/desenhar — sem isto
+            // o draw lacha o frame ANTERIOR ainda em trânsito (off-by-one).
             for (frame in 0 until totalFrames) {
                 val t = frame * 1_000_000_000L / fps
                 egl.makeCurrent(eglSurface!!)
@@ -115,7 +122,15 @@ class VideoExporter(private val context: Context) {
                 r.enableBlending()
                 for (layer in layers) {
                     if (!layer.isActive) continue
-                    layer.decodeUntilLooped(t + layer.clip.sourceInNanos)
+                    val arrBase = layer.frameSurface.framesArrived
+                    val delivered = layer.framesDelivered
+                    decodeToInstant(layer, t + layer.clip.sourceInNanos)
+                    if (layer.framesDelivered > delivered) {
+                        check(layer.frameSurface.awaitArrivals(
+                            arrBase + (layer.framesDelivered - delivered), 2_000L)) {
+                            "layer ${layer.slot}: frame entregue não chegou à textura"
+                        }
+                    }
                     r.drawLayer(layer, layer.clip.opacity, layer.clip.transform)
                 }
                 egl.setPresentationTime(eglSurface!!, t)
@@ -126,6 +141,9 @@ class VideoExporter(private val context: Context) {
                 drainEncoder(encoder, session, bufferInfo, allowTimeout = true,
                     onError = { encodeError = it })
             }
+            // seeks do CICLO executados durante o encode (1 por passagem do
+            // material) — capturado ANTES da comparação de qualidade
+            seekCount = layers.sumOf { it.seekCount }
 
             encoder.signalEndOfInputStream()
             // drenar o resto até EOS (timeout 10s)
@@ -167,7 +185,8 @@ class VideoExporter(private val context: Context) {
         encodeError?.let { throw IllegalStateException("encoder: $it") }
 
         return ExportResult(outPath.absolutePath, framesEncoded,
-            System.currentTimeMillis() - t0, quality, qualityDetail, outPath.length())
+            System.currentTimeMillis() - t0, quality, qualityDetail, outPath.length(),
+            seekCount)
     }
 
     /** Activação com retry: cada camada tem de ENTREGAR um frame. */
@@ -186,6 +205,22 @@ class VideoExporter(private val context: Context) {
             }
         }
         return active
+    }
+
+    /**
+     * Descodifica a camada até ao instante [target] COM DETERMINISMO:
+     * bombeia enquanto o decoder não confirmar o estado — só sai com Held
+     * (o próximo frame é adiantado => a textura já tem o frame mais
+     * recente <= target), Eos (fim do material) ou deadline (best effort).
+     * Sem isto, um tick podia desenhar um frame anterior ainda em trânsito.
+     */
+    private fun decodeToInstant(layer: VideoLayer, target: Long) {
+        val deadline = System.currentTimeMillis() + 2_000L
+        var st = layer.decodeUntilLooped(target)
+        while (st !is VideoLayer.DecodeStatus.Held && st !is VideoLayer.DecodeStatus.Eos &&
+            System.currentTimeMillis() < deadline) {
+            st = layer.decodeUntilLooped(target)
+        }
     }
 
     companion object {
@@ -282,7 +317,14 @@ class VideoExporter(private val context: Context) {
         renderer.enableBlending()
         for (layer in layers) {
             if (!layer.isActive) continue
-            layer.decodeUntilLooped(t + layer.clip.sourceInNanos)
+            val arrBase = layer.frameSurface.framesArrived
+            val delivered = layer.framesDelivered
+            decodeToInstant(layer, t + layer.clip.sourceInNanos)
+            if (layer.framesDelivered > delivered) {
+                // esperar o frame do instante certo CHEGAR antes de desenhar
+                layer.frameSurface.awaitArrivals(
+                    arrBase + (layer.framesDelivered - delivered), 2_000L)
+            }
             renderer.drawLayer(layer, layer.clip.opacity, layer.clip.transform)
         }
         val refRgba = glReadRgba(w, h)
@@ -388,13 +430,27 @@ class VideoExporter(private val context: Context) {
             val deadline = System.currentTimeMillis() + 10_000L
             val halfFrame = 500_000_000L / 30L / 2   // metade de um frame @30fps
 
+            // M0-A.1 ronda 2.1: contar as CHEGADAS — cada
+            // releaseOutputBuffer(idx, true) gera um onFrameAvailable; antes
+            // de desenhar esperamos que TODOS os frames libertados tenham
+            // chegado, garantindo que updateTexImage lacha o frame do
+            // instante pedido (e não um anterior em trânsito).
+            val arrBase = fs.framesArrived
+            var rendered = 0L
+
             fun drawAndRead(): IntArray? {
+                // todos os frames libertados já chegaram (garantido pelo
+                // awaitArrivals antes de chamar); latch do último
                 if (!fs!!.awaitFrame(1_000L)) return null
                 renderer!!.viewport(w, h)
                 renderer!!.clear()
                 renderer!!.drawSurface(fs, 1f, Transform2D())
                 return glReadRgba(w, h)
             }
+
+            /** Espera todos os frames libertados chegarem à BufferQueue. */
+            fun awaitRendered(timeoutMs: Long = 2_000L): Boolean =
+                fs.awaitArrivals(arrBase + rendered, timeoutMs)
 
             outer@ while (System.currentTimeMillis() < deadline) {
                 // alimentar o decoder
@@ -418,28 +474,28 @@ class VideoExporter(private val context: Context) {
                     val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                     val pts = info.presentationTimeUs * 1000L
                     when {
-                        // frame à hora: renderizar, desenhar, ler
+                        // frame à hora: renderizar, ESPERAR A CHEGADA, desenhar, ler
                         pts >= tNanos - halfFrame && pts <= tNanos + halfFrame -> {
                             codec.releaseOutputBuffer(outIdx, true)
-                            result = drawAndRead()
+                            rendered++
+                            if (awaitRendered()) result = drawAndRead()
                             break@outer
                         }
                         // ainda antes do instante: renderizar (fica na textura)
                         pts < tNanos - halfFrame && !eos -> {
                             codec.releaseOutputBuffer(outIdx, true)
+                            rendered++
                         }
-                        // passou o instante: a textura tem o frame anterior
+                        // passou o instante: a textura tem o último frame aquecido
                         else -> {
-                            if (fs.frameAvailable || fs.awaitFrame(500L)) {
-                                result = drawAndRead()
-                            }
+                            if (awaitRendered(1_000L)) result = drawAndRead()
                             if (!eos) codec.releaseOutputBuffer(outIdx, false)
                             break@outer
                         }
                     }
                     if (eos) {
                         // EOS sem frame na janela: desenhar o que ficou na textura
-                        if (fs.frameAvailable || fs.awaitFrame(500L)) result = drawAndRead()
+                        if (awaitRendered(1_000L)) result = drawAndRead()
                         break@outer
                     }
                 } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && fedEos) {

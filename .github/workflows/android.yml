@@ -109,12 +109,21 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
-      - name: KVM available
+      - name: KVM available and accessible
         run: |
+          # /dev/kvm EXISTE mas o utilizador runner não tem permissões
+          # (grupo kvm) — o emulador x86_64 morre sem aceleração. O check
+          # anterior só testava a EXISTÊNCIA do ficheiro (run 52011058058:
+          # "This user doesn't have permissions to use KVM").
           if [ ! -e /dev/kvm ]; then
             echo "::error::/dev/kvm não existe — emulador sem aceleração"
             exit 1
           fi
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "sem leitura/escrita em /dev/kvm — a abrir permissões"
+            sudo chmod 666 /dev/kvm
+          fi
+          test -r /dev/kvm && test -w /dev/kvm
           ls -l /dev/kvm
 
       - name: Install emulator + system image (API 34 x86_64)

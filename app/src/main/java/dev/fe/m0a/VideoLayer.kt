@@ -63,6 +63,10 @@ class VideoLayer(
     var durationNanos: Long = 0L
         private set
 
+    /** Nº de seek+flush executados (ronda 2.1: contar seeks por ciclo). */
+    var seekCount: Long = 0
+        private set
+
     /** Buffer de saída RETIDO (frame adiantado em relação ao relógio). */
     private var heldIdx = -1
     private var heldPts = -1L
@@ -117,6 +121,8 @@ class VideoLayer(
         object Idle : DecodeStatus
         data class Delivered(val ptsNanos: Long) : DecodeStatus
         data class Dropped(val ptsNanos: Long) : DecodeStatus
+        /** Frame adiantado retido — ainda não pode ser mostrado (antes do PTS). */
+        object Held : DecodeStatus
         object Eos : DecodeStatus
     }
 
@@ -140,15 +146,22 @@ class VideoLayer(
 
     /**
      * Descodifica com CICLO do material: o alvo é reduzido ao módulo da
-     * duração do vídeo; no EOS (ou quando o alvo recua porque o material
-     * recomeçou) faz seek+flush e continua a descodificar. Usado pelo
-     * benchmark de 5 min e pelo export quando o material é mais curto que
-     * a composição.
+     * duração do vídeo; quando o alvo RECUA (o material recomeçou) faz
+     * seek+flush e continua. Usado pelo benchmark de 5 min e pelo export
+     * quando o material é mais curto que a composição.
+     *
+     * Anti seek/flush repetidos (ronda 2.1):
+     *  - rewindForLoop() REINICIA lastPtsNanos para o ponto de seek — a
+     *    condição `local + TOL < lastPts` deixa de se verificar logo após o
+     *    rewind (um único flush por ciclo);
+     *  - NÃO se rebobina no EOS em si: com o material esgotado o frame fica
+     *    congelado até o alvo recuar de facto (o rewind por EOS rebobinava
+     *    a cauda da 1ª passagem — seek supérfluo e seeks/ciclo > 1).
      */
     fun decodeUntilLooped(targetPtsNanos: Long, timeoutUs: Long = 10_000L): DecodeStatus {
         if (durationNanos <= 0L) return decodeUntil(targetPtsNanos, timeoutUs)
         val local = targetPtsNanos % durationNanos
-        if (outputEos || local + TOLERANCE_NS < lastPtsNanos) {
+        if (local + TOLERANCE_NS < lastPtsNanos) {
             rewindForLoop(local)
         }
         return decodeUntil(local, timeoutUs)
@@ -162,29 +175,38 @@ class VideoLayer(
             heldIdx = -1; heldPts = -1L
         }
         codec?.flush()
-        // PREVIOUS_SYNC: começa num sync ANTES do alvo — os frames que ficam
-        // atrás são largados pelo drainOutput até alcançar o instante certo.
+        // PREVIOUS_SYNC: começa num sync ANTES do alvo; os frames atrás do
+        // alvo são renderizados para a textura (overwrites invisíveis: só o
+        // último conteúdo é desenhado) até chegar ao instante certo.
         extractor?.seekTo(nanos / 1000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
         inputDone = false
         outputEos = false
+        // REINICIAR lastPts para o ponto de seek: evita que decodeUntilLooped
+        // volte a fazer seek+flush no tick seguinte (o alvo «recuou» apenas
+        // porque o material recomeçou — não é um recuo real do relógio).
+        lastPtsNanos = nanos
+        seekCount++
     }
 
     /**
-     * Alimenta o descodificador até um PTS >= targetPtsNanos sair
-     * (frame disponível na textura) ou EOS. Devolve o último evento.
+     * Alimenta o descodificador até ao instante [targetPtsNanos]: o frame
+     * mostrado é sempre o MAIS RECENTE com pts <= alvo (regra estrita —
+     * um frame adiantado NUNCA é mostrado antes do seu PTS).
      */
     fun decodeUntil(targetPtsNanos: Long, timeoutUs: Long = 10_000L): DecodeStatus {
         val c = codec ?: return DecodeStatus.Eos
         val ex = extractor ?: return DecodeStatus.Eos
 
-        var last: DecodeStatus = DecodeStatus.Idle
-
-        // 1) frame retido (adiantado) que o relógio já alcançou -> entregar
-        if (heldIdx >= 0 && heldPts <= targetPtsNanos + TOLERANCE_NS) {
+        // 1) frame retido: mostrar só quando o relógio alcança o seu PTS;
+        //    enquanto isso, NÃO drenar (os próximos seriam ainda mais
+        //    adiantados) nem alimentar o decoder.
+        var result: DecodeStatus? = null
+        if (heldIdx >= 0) {
+            if (heldPts > targetPtsNanos) return DecodeStatus.Held
             c.releaseOutputBuffer(heldIdx, true)
             framesDelivered++
             lastPtsNanos = heldPts
-            last = DecodeStatus.Delivered(heldPts)
+            result = DecodeStatus.Delivered(heldPts)
             heldIdx = -1; heldPts = -1L
         }
 
@@ -206,14 +228,14 @@ class VideoLayer(
             }
         }
 
-        // 3) drenar saída
-        last = drainOutput(c, targetPtsNanos, timeoutUs, last)
-        return last
+        // 3) drenar saída (pode renderizar mais frames <= alvo e/ou reter o
+        //    próximo adiantado)
+        val drained = drainOutput(c, targetPtsNanos, timeoutUs)
+        return if (drained is DecodeStatus.Idle && result != null) result else drained
     }
 
-    private fun drainOutput(c: MediaCodec, targetPts: Long, timeoutUs: Long,
-                            initial: DecodeStatus): DecodeStatus {
-        var last = initial
+    private fun drainOutput(c: MediaCodec, targetPts: Long, timeoutUs: Long): DecodeStatus {
+        var last: DecodeStatus = DecodeStatus.Idle
         val info = MediaCodec.BufferInfo()
         while (true) {
             val outIdx = c.dequeueOutputBuffer(info, timeoutUs)
@@ -222,36 +244,11 @@ class VideoLayer(
                     val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                     if (eos) outputEos = true
                     val pts = info.presentationTimeUs * 1000L
-                    when {
-                        eos || pts < targetPts - TOLERANCE_NS -> {
-                            // atrasado em relação ao relógio (ou fim de stream)
-                            c.releaseOutputBuffer(outIdx, false)
-                            framesDropped++
-                            last = DecodeStatus.Dropped(pts)
-                        }
-                        pts > targetPts + TOLERANCE_NS -> {
-                            // ADIANTADO em relação ao relógio: RETER. Se já havia
-                            // um retido, esse é o mais próximo do relógio ->
-                            // renderizá-lo agora e reter o novo.
-                            if (heldIdx >= 0) {
-                                c.releaseOutputBuffer(heldIdx, true)
-                                framesDelivered++
-                                lastPtsNanos = heldPts
-                                last = DecodeStatus.Delivered(heldPts)
-                            }
-                            heldIdx = outIdx
-                            heldPts = pts
-                        }
-                        else -> {
-                            // à hora: renderizar para a textura
-                            c.releaseOutputBuffer(outIdx, true)
-                            framesDelivered++
-                            lastPtsNanos = pts
-                            last = DecodeStatus.Delivered(pts)
-                        }
-                    }
-                    if (outputEos) {
-                        // EOS: o retido é o último frame — render para a textura
+                    if (eos) {
+                        // fim de stream: descartar (sem conteúdo novo)
+                        c.releaseOutputBuffer(outIdx, false)
+                        if (info.size > 0) framesDropped++
+                        // o retido é o último frame — render para congelar a textura
                         if (heldIdx >= 0) {
                             c.releaseOutputBuffer(heldIdx, true)
                             framesDelivered++
@@ -263,6 +260,21 @@ class VideoLayer(
                             durationNanos = lastPtsNanos + TOLERANCE_NS
                         return DecodeStatus.Eos
                     }
+                    if (pts > targetPts) {
+                        // ADIANTADO em relação ao relógio: RETER e PARAR de
+                        // drenar — nunca é mostrado antes do seu PTS e os
+                        // próximos frames seriam ainda mais adiantados.
+                        heldIdx = outIdx
+                        heldPts = pts
+                        return last
+                    }
+                    // pts <= alvo: é o frame MAIS RECENTE até ao instante
+                    // pedido -> renderizar para a textura (o conteúdo
+                    // intermédio nunca é desenhado; só o último fica).
+                    c.releaseOutputBuffer(outIdx, true)
+                    framesDelivered++
+                    lastPtsNanos = pts
+                    last = DecodeStatus.Delivered(pts)
                 }
                 outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> return last
                 else -> /* INFO_OUTPUT_FORMAT_CHANGED etc */ continue
