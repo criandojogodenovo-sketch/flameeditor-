@@ -123,7 +123,7 @@ class ProxyGenerator(private val context: Context) {
             renderer!!.canvas(srcW, srcH)
             renderer!!.setup()
 
-            decoder = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
+            decoder = CodecSelector.createDecoder(fmt.getString(MediaFormat.KEY_MIME)!!)
             decoder!!.configure(fmt, android.view.Surface(st), null, 0)
             decoder!!.start()
 

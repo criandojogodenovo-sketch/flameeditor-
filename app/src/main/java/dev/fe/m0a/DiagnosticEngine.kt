@@ -70,6 +70,12 @@ class DiagnosticEngine(private val activity: Activity) {
     private val scope = kotlinx.coroutines.MainScope()
     private val gen = ProxyGenerator(activity)
     private val exporter = VideoExporter(activity)
+    // M0-A.1 ronda 2.1: contexto de APLICAÇÃO para prefs/resolve — a
+    // Activity pode ser destruída enquanto a coroutine de restauro corre
+    // (ex.: ActivityScenario em testes) e ContextWrapper de uma Activity
+    // destruída lança NullPointerException no getSharedPreferences —
+    // crash do processo inteiro (run 52016896414).
+    private val appContext: Context = activity.applicationContext
     private val benchCtl: BenchmarkController get() = (activity as? MainActivity)?.benchmarkCtl
         ?: BenchmarkController(activity)
 
@@ -154,12 +160,12 @@ class DiagnosticEngine(private val activity: Activity) {
     } catch (_: Exception) { u.lastPathSegment ?: "?" }
 
     private fun saveUris(uris: List<String>) {
-        activity.getSharedPreferences("m0a1", Context.MODE_PRIVATE)
+        appContext.getSharedPreferences("m0a1", Context.MODE_PRIVATE)
             .edit().putString("savedUris", uris.joinToString("\n")).apply()
     }
 
     private fun savedUris(): List<String> {
-        val s = activity.getSharedPreferences("m0a1", Context.MODE_PRIVATE)
+        val s = appContext.getSharedPreferences("m0a1", Context.MODE_PRIVATE)
             .getString("savedUris", "") ?: ""
         return s.lines().filter { it.isNotBlank() }
     }
@@ -168,35 +174,50 @@ class DiagnosticEngine(private val activity: Activity) {
      * M0-A.1 ronda 2: RESTAURO REAL — reimporta as URIs guardadas (a cache
      * local pode ter sido limpa pelo sistema entre execuções; a permissão
      * persistente permite re-copiar/re-sondar). Antes só registava um log.
+     *
+     * Ronda 2.1: NUNCA pode crashar o processo — corre numa coroutine
+     * durante onCreate; se a Activity morrer a meio (rotação/testes),
+     * aborta em silêncio.
      */
     private suspend fun restoreSavedUris() = withContext(Dispatchers.IO) {
-        val saved = savedUris()
-        if (saved.isEmpty()) return@withContext
-        logEvent("arranque: ${saved.size} URI(s) de sessão anterior — a restaurar")
-        val restored = mutableListOf<Uri>()
-        for (s in saved.take(3)) {
-            try {
-                val u = Uri.parse(s)
-                // só restaura URIs com permissão de leitura persistida válida
-                val hasPermission = activity.contentResolver.persistedUriPermissions
-                    .any { it.uri == u && it.isReadPermission }
-                if (!hasPermission) {
-                    logEvent("restauro: sem permissão persistente para $s — ignorada")
-                    continue
-                }
-                restored.add(u)
-            } catch (t: Throwable) {
-                logEvent("restauro: URI inválida ($s): ${t.message}")
+        try {
+            val saved = savedUris()
+            if (saved.isEmpty()) return@withContext
+            // só restaurar com a Activity viva (contentResolver/SAF dela)
+            if (activity.isFinishing || activity.isDestroyed) {
+                Log.d("FeEngine", "restauro abortado: activity a morrer")
+                return@withContext
             }
+            logEvent("arranque: ${saved.size} URI(s) de sessão anterior — a restaurar")
+            val restored = mutableListOf<Uri>()
+            for (s in saved.take(3)) {
+                try {
+                    val u = Uri.parse(s)
+                    // só restaura URIs com permissão de leitura persistida válida
+                    val hasPermission = appContext.contentResolver.persistedUriPermissions
+                        .any { it.uri == u && it.isReadPermission }
+                    if (!hasPermission) {
+                        logEvent("restauro: sem permissão persistente para $s — ignorada")
+                        continue
+                    }
+                    restored.add(u)
+                } catch (t: Throwable) {
+                    logEvent("restauro: URI inválida ($s): ${t.message}")
+                }
+            }
+            if (restored.isEmpty()) {
+                logEvent("restauro: nenhuma URI recuperável")
+                return@withContext
+            }
+            // reutiliza o caminho de importação (permissão + cópia local + probe)
+            importVideos(restored)
+            val ok = _state.value.videos.count { it.importState == ImportState.READY }
+            logEvent("restauro: $ok vídeo(s) reimportado(s) de sessão anterior")
+        } catch (t: Throwable) {
+            // o restauro é best-effort: um crash aqui derruba o processo
+            // inteiro (coroutine sem supervisor no uncaught handler)
+            Log.w("FeEngine", "restauro falhou (ignorado): ${t.message}")
         }
-        if (restored.isEmpty()) {
-            logEvent("restauro: nenhuma URI recuperável")
-            return@withContext
-        }
-        // reutiliza o caminho de importação (permissão + cópia local + probe)
-        importVideos(restored)
-        val ok = _state.value.videos.count { it.importState == ImportState.READY }
-        logEvent("restauro: $ok vídeo(s) reimportado(s) de sessão anterior")
     }
 
     // ------------------------------------------------------------ export

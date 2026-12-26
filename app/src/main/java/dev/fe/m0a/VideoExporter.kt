@@ -420,7 +420,7 @@ class VideoExporter(private val context: Context) {
             renderer.canvas(w, h)
             renderer.setup()
 
-            codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
+            codec = CodecSelector.createDecoder(fmt.getString(MediaFormat.KEY_MIME)!!)
             codec.configure(fmt, Surface(st), null, 0)
             codec.start()
 

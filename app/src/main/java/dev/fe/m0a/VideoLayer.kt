@@ -105,7 +105,9 @@ class VideoLayer(
                 format.getInteger(MediaFormat.KEY_COLOR_STANDARD) else null,
         )
         val codecFormat = MediaFormat.createVideoFormat(mime, width, height)
-        val c = MediaCodec.createDecoderByType(mime)
+        // ronda 2.1: o decoder goldfish do emulador não produz output em
+        // modo headless — o CodecSelector usa o SW do Android nesse caso
+        val c = CodecSelector.createDecoder(mime)
         c.configure(codecFormat, surface, null, 0)
         c.start()
         codecStarted = true
