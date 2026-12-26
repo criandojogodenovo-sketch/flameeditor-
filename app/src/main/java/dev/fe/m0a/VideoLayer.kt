@@ -104,11 +104,15 @@ class VideoLayer(
             if (format.containsKey(MediaFormat.KEY_COLOR_STANDARD))
                 format.getInteger(MediaFormat.KEY_COLOR_STANDARD) else null,
         )
-        val codecFormat = MediaFormat.createVideoFormat(mime, width, height)
-        // ronda 2.1: o decoder goldfish do emulador não produz output em
-        // modo headless — o CodecSelector usa o SW do Android nesse caso
+        // ronda 2.1: CONFIGURAR COM O FORMATO DO TRACK (contém csd-0/csd-1 —
+        // SPS/PPS do ficheiro). Antes usava-se createVideoFormat(mime,w,h),
+        // um formato "nu" SEM parameter sets: sem csd, muitos decoders nunca
+        // produzem output — ERA a causa real do 0/3 no aparelho e do 0/3 no
+        // emulador (o ProxyGenerator, que configura com o formato do track,
+        // descodifica sem problema; verificado na run 52018852910: prova4
+        // PASS, prova1/prova3e5/prova7 0 activos).
         val c = CodecSelector.createDecoder(mime)
-        c.configure(codecFormat, surface, null, 0)
+        c.configure(format, surface, null, 0)
         c.start()
         codecStarted = true
         codecName = c.name
