@@ -128,21 +128,27 @@ fun DiagnosticApp(engine: DiagnosticEngine,
         )
     ) {
         Surface(modifier = Modifier.fillMaxSize(), color = GraphiteBg) {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
-                contentPadding = PaddingValues(vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                item { Header(state) }
-                item { VideoList(state) }
-                item { PreviewCard(state, live, benchmark) }
-                item { BenchmarkCard(state, live, benchmark) }
-                item { ExportCard(state) }
-                item { ProxyCard(state) }
-                item { DspCard(state) }
-                item { ProbeCard(state) }
-                item { LogCard(state) }
-                item { Spacer(Modifier.height(24.dp)) }
+            // M0-A.1 ronda 2: o SurfaceView do preview é FIXO, FORA da
+            // LazyColumn — dentro da lista, o scroll destruía a surface e
+            // parava o benchmark a meio. O preview fica sempre visível;
+            // os cartões é que fazem scroll por baixo.
+            Column(modifier = Modifier.fillMaxSize()) {
+                PreviewCard(state, live, benchmark)
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+                    contentPadding = PaddingValues(vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    item { Header(state) }
+                    item { VideoList(state) }
+                    item { BenchmarkCard(state, live, benchmark) }
+                    item { ExportCard(state) }
+                    item { ProxyCard(state) }
+                    item { DspCard(state) }
+                    item { ProbeCard(state) }
+                    item { LogCard(state) }
+                    item { Spacer(Modifier.height(24.dp)) }
+                }
             }
         }
     }
@@ -226,7 +232,11 @@ fun VideoRow(index: Int, v: VideoInfo, onPick: () -> Unit) {
 
 @Composable
 fun PreviewCard(state: DiagnosticEngine.EngineState, live: LiveMetrics, benchmark: BenchmarkController) {
-    Card(colors = CardDefaults.cardColors(containerColor = GraphiteSurface)) {
+    Card(colors = CardDefaults.cardColors(containerColor = GraphiteSurface),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .padding(top = 16.dp)) {
         Column(Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("PREVIEW 540p30", color = TextPrimary, fontWeight = FontWeight.Bold,
@@ -246,8 +256,10 @@ fun PreviewCard(state: DiagnosticEngine.EngineState, live: LiveMetrics, benchmar
                 })
             }
             Spacer(Modifier.height(8.dp))
-            // preview real: SurfaceView usado pelo BenchmarkController via EGL
-            if (state.videos.count { it.importState == ImportState.READY } >= 1) {
+            // preview real: SurfaceView usado pelo BenchmarkController via EGL.
+            // SEMPRE presente (mesmo sem vídeos) — a surface não pode ser
+            // criada/destruída pelo estado da lista.
+            Box(Modifier.fillMaxWidth().height(220.dp)) {
                 AndroidView(factory = { ctx ->
                     SurfaceView(ctx).apply {
                         previewRefForBenchmark = this
@@ -257,10 +269,10 @@ fun PreviewCard(state: DiagnosticEngine.EngineState, live: LiveMetrics, benchmar
                     .fillMaxWidth()
                     .height(220.dp)
                     .background(Color.Black))
-            } else {
-                Box(Modifier.fillMaxWidth().height(120.dp).background(Color.Black),
-                    contentAlignment = Alignment.Center) {
-                    Text("importa vídeos para o preview", color = TextSecondary, fontSize = 12.sp)
+                if (state.videos.count { it.importState == ImportState.READY } == 0) {
+                    Text("importa vídeos para o preview",
+                        color = TextSecondary, fontSize = 12.sp,
+                        modifier = Modifier.align(Alignment.Center))
                 }
             }
             Text("frames entregues ${live.framesDelivered} · perdidos ${live.framesDropped}",

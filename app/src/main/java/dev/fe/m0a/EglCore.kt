@@ -13,11 +13,18 @@ import android.view.Surface
  * e para o preview do SurfaceView. M0-A.1: extraído para ficheiro próprio
  * (usado por VideoExporter, ProxyGenerator e BenchmarkController).
  *
- * Correctções M0-A.1:
- *  - releaseSurface() para destruir surfaces individualmente;
- *  - createPbufferSurface() para ler o render de volta (glReadPixels);
- *  - escolha de config com RECORDABLE_ANDROID (se disponível) para
- *    compatibilidade com Surface do MediaCodec em API 24+.
+ * Correcções M0-A.1 (ronda 2, auditoria do aparelho):
+ *  - EGL_RECORDABLE_ANDROID no eglChooseConfig (com fallback se o driver
+ *    não tiver config recordable): obrigatório para que a Surface do
+ *    MediaCodec (encoder) aceite o conteúdo EGL — sem isto, alguns
+ *    encoders produzem frames pretos/vazios;
+ *  - release() NÃO chama eglTerminate: o display EGL (default) é
+ *    PARTILHADO com o resto do processo (view hierarchy, MediaCodec,
+ *    outras instâncias EglCore) — terminar o display invalida surfaces e
+ *    contextos alheios. Quem inicializa o display do sistema não o deve
+ *    terminar (o Android inicializa-o à partida do processo).
+ *  - surfaceWidth/surfaceHeight para o compositor acertar o viewport com
+ *    o tamanho real da Surface do preview.
  */
 class EglCore {
     private val display: EGLDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -26,24 +33,36 @@ class EglCore {
 
     init {
         check(EGL14.eglInitialize(display, IntArray(1), 0, IntArray(1), 0)) { "eglInitialize" }
-        val attribs = intArrayOf(
+        config = chooseConfig()
+        context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT,
+            intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0)
+        check(context != EGL14.EGL_NO_CONTEXT) { "eglCreateContext" }
+    }
+
+    /**
+     * Config com EGL_RECORDABLE_ANDROID (MediaCodec/encoder); se o driver
+     * não tiver nenhuma, degrada para config 8888 sem recordable.
+     */
+    private fun chooseConfig(): EGLConfig {
+        val base = mutableListOf(
             EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
             EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT or EGL14.EGL_PBUFFER_BIT,
             EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8,
             EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
-            EGL14.EGL_NONE
         )
-        // assinatura Android: (display, attribs:IntArray, attribsOffset,
-        //   configs:Array<EGLConfig?>, configsOffset, bufSize, numConfigs:IntArray, offset)
+        val withRecordable = (base + listOf(EGL_RECORDABLE_ANDROID, 1,
+            EGL14.EGL_NONE)).toIntArray()
+        val plain = (base + listOf(EGL14.EGL_NONE)).toIntArray()
+
         val configs = arrayOfNulls<EGLConfig>(1)
         val num = IntArray(1)
-        check(EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, num, 0) && num[0] > 0) {
-            "eglChooseConfig"
+        if (EGL14.eglChooseConfig(display, withRecordable, 0, configs, 0, 1, num, 0) && num[0] > 0) {
+            return configs[0]!!
         }
-        config = configs[0]
-        context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT,
-            intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0)
-        check(context != EGL14.EGL_NO_CONTEXT) { "eglCreateContext" }
+        check(EGL14.eglChooseConfig(display, plain, 0, configs, 0, 1, num, 0) && num[0] > 0) {
+            "eglChooseConfig (nem com nem sem EGL_RECORDABLE_ANDROID)"
+        }
+        return configs[0]!!
     }
 
     fun createWindowSurface(surface: Surface): EGLSurface {
@@ -77,10 +96,30 @@ class EglCore {
         if (s != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, s)
     }
 
+    /** Dimensão real (píxeis) da EGLSurface dada. */
+    fun surfaceWidth(s: EGLSurface): Int {
+        val v = IntArray(1)
+        check(EGL14.eglQuerySurface(display, s, EGL14.EGL_WIDTH, v, 0)) { "eglQuerySurface w" }
+        return v[0]
+    }
+
+    fun surfaceHeight(s: EGLSurface): Int {
+        val v = IntArray(1)
+        check(EGL14.eglQuerySurface(display, s, EGL14.EGL_HEIGHT, v, 0)) { "eglQuerySurface h" }
+        return v[0]
+    }
+
     fun release() {
         EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE,
             EGL14.EGL_NO_CONTEXT)
         EGL14.eglDestroyContext(display, context)
-        EGL14.eglTerminate(display)
+        // SEM eglTerminate: o display default é partilhado pelo processo
+        // (view system, MediaCodec, outras EglCore) — terminá-lo destrói
+        // contextos/surfaces de terceiros (bug do ecrã preto pós-export).
+    }
+
+    companion object {
+        /** Extensão Android: surface gravável pelo MediaCodec (não em EGL14). */
+        const val EGL_RECORDABLE_ANDROID = 0x3142
     }
 }

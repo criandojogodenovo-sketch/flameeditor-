@@ -23,16 +23,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
  * (frames entregues/perdidos, descodificadores, memória, térmico, erros)
  * e produz um relatório partilhável (texto + JSON).
  *
- * M0-A.1 (correcções):
- *  - contexto EGL REAL para a Surface do preview (antes: eglMakeCurrent
- *    com EGL_NO_CONTEXT — nada era desenhado, daí o ecrã preto);
- *  - render a 30fps conduzido pelo relógio (não spin a consumir CPU);
- *  - métricas de frames lidas por diferença (antes acumulava frames já
- *    contados em cada iteração -> números inflacionados);
- *  - activeDecoders = instâncias que produziram >=1 frame (não camadas
- *    configuradas);
- *  - cancelável, sem execução duplicada, liberta recursos no fim;
- *  - estado ao vivo (LiveMetrics) publicado para a UI.
+ * Correcções da auditoria M0-A.1 (ronda 2):
+ *  - ACTIVAÇÃO: decodeFirstFrame() com timeout por camada (o decoder
+ *    precisa de várias iterações antes do 1º frame — antes 0/3 activos);
+ *  - CICLO: no EOS do material, seek+flush e continuar (vídeos < 5 min
+ *    REPETEM); vídeos <60 s ou não-1080p30 geram AVISO de teste inválido
+ *    (continuam a correr em ciclo);
+ *  - VIEWPORT REAL: o viewport do preview é o da Surface do SurfaceView
+ *    (não 960×540 fixo) e a projecção faz aspect-fit do canvas;
+ *  - CANCELADO vs TERMINADO: stop() (botão/superfície destruída) dá
+ *    CANCELLED; só o fim natural do ciclo dá FINISHED;
+ *  - EXPORT INDEPENDENTE: runExport() cria o PRÓPRIO grafo/camadas/EGL
+ *    (as camadas do benchmark são libertadas no fim da sessão) e falha
+ *    se 0 camadas activas.
  */
 class BenchmarkController(private val activity: Activity) {
 
@@ -42,6 +45,7 @@ class BenchmarkController(private val activity: Activity) {
         const val FPS = 30
         const val BENCH_SECONDS = 300
         const val MIN_VIDEO_SECONDS = 60
+        const val ACTIVATE_TIMEOUT_MS = 3_000L
         private const val FRAME_NS = NANO_PER_SEC / FPS   // 33,3ms
     }
 
@@ -50,10 +54,13 @@ class BenchmarkController(private val activity: Activity) {
     private val layers = java.util.concurrent.CopyOnWriteArrayList<VideoLayer>()
     private var graph: RenderGraph? = null
     private var previewSurfaceRef: SurfaceView? = null
+    private var lastVideoPaths: List<String> = emptyList()
+    @Volatile private var cancelRequested = false
 
     // métricas
     private val samples = mutableListOf<MemorySample>()
     private val errors = mutableListOf<String>()
+    private val warnings = mutableListOf<String>()
     private var framesDelivered = 0L
     private var framesDropped = 0L
     private var lastLayerDelivered = 0L
@@ -73,13 +80,75 @@ class BenchmarkController(private val activity: Activity) {
         override fun surfaceDestroyed(h: SurfaceHolder) { stop() }
     }
 
+    /** Grafo de 3 camadas a partir dos caminhos (partilhado por preview/export). */
+    fun buildGraphFor(videoPaths: List<String>): RenderGraph {
+        val clips = videoPaths.take(3).mapIndexed { i, p ->
+            Clip(
+                id = "v$i", mediaPath = p, kind = ClipKind.VIDEO,
+                sourceInNanos = 0, sourceOutNanos = MIN_VIDEO_SECONDS * 1_000_000_000L,
+                timelineInNanos = 0L,
+                opacity = floatArrayOf(1.0f, 0.7f, 0.5f)[i],
+                transform = Transform2D(
+                    translateX = 0.02f * (i - 1), translateY = 0.02f * (i - 1),
+                    scale = 1f - 0.05f * i, rotationDegrees = 0f),
+                trackIndex = i, zOrder = i,
+            )
+        }
+        return RenderGraph(
+            nodes = clips.mapIndexed { i, c -> RenderNode(c, i) },
+            edges = clips.mapIndexed { i, c ->
+                RenderEdge(i, -1, c.opacity, c.transform) },
+            outputWidth = OUT_W, outputHeight = OUT_H, targetFps = FPS,
+        )
+    }
+
+    /** Cria uma camada com SurfaceTexture desanexada (o renderer anexa ao EGL actual). */
+    private fun newLayer(clip: Clip, slot: Int): VideoLayer {
+        val st = android.graphics.SurfaceTexture(0)
+        st.setDefaultBufferSize(1920, 1080)
+        st.detachFromGLContext()   // fica desanexada; GlRenderer faz attachToGLContext
+        val layer = VideoLayer(clip, slot, st)
+        layer.prepare()
+        return layer
+    }
+
+    /**
+     * Activa camadas com fallback progressivo (3 -> 2 -> 1): só conta como
+     * activa uma camada cujo decoder ENTREGOU um frame (decodeFirstFrame
+     * repete até sair frame ou EoS/timeout). Um decoder que falha não
+     * impede tentar as restantes camadas.
+     */
+    fun tryActivateWithFallback(all: List<VideoLayer>): Int {
+        var active = 0
+        for (layer in all) {
+            try {
+                val status = layer.decodeFirstFrame(ACTIVATE_TIMEOUT_MS)
+                if (status is VideoLayer.DecodeStatus.Delivered ||
+                    status is VideoLayer.DecodeStatus.Dropped) {
+                    layer.markActive()
+                    active++
+                } else {
+                    errors.add("layer ${layer.slot}: decoder sem frames (EoS/timeout " +
+                        "em ${ACTIVATE_TIMEOUT_MS}ms) — ${layer.codecName}")
+                }
+            } catch (t: Throwable) {
+                errors.add("layer ${layer.slot}: decoder falhou ao abrir/produzir: ${t.message}")
+            }
+        }
+        return active
+    }
+
     // ---------------------------------------------------------------- start
-    fun startWith(videoPaths: List<String>, preview: SurfaceView) {
+    fun startWith(videoPaths: List<String>, preview: SurfaceView,
+                  seconds: Int = BENCH_SECONDS) {
         if (!running.compareAndSet(false, true)) return   // impede duplicação
         startedAtMs = System.currentTimeMillis()
-        samples.clear(); errors.clear()
+        samples.clear(); errors.clear(); warnings.clear()
         framesDelivered = 0; framesDropped = 0
         lastLayerDelivered = 0; lastLayerDropped = 0
+        cancelRequested = false
+        previewSurfaceRef = preview
+        lastVideoPaths = videoPaths
 
         Thread {
             var egl: EglCore? = null
@@ -89,45 +158,37 @@ class BenchmarkController(private val activity: Activity) {
                 val thermalL = pm::getCurrentThermalStatus
                 thermalStatus = thermalStatusOf(thermalL())
 
-                // timeline comum (3 clips, 60 s cada, opacidades/transf diferentes)
-                val clips = videoPaths.take(3).mapIndexed { i, p ->
-                    Clip(
-                        id = "v$i", mediaPath = p, kind = ClipKind.VIDEO,
-                        sourceInNanos = 0, sourceOutNanos = MIN_VIDEO_SECONDS * 1_000_000_000L,
-                        timelineInNanos = 0L,
-                        opacity = floatArrayOf(1.0f, 0.7f, 0.5f)[i],
-                        transform = Transform2D(
-                            translateX = 0.02f * (i - 1), translateY = 0.02f * (i - 1),
-                            scale = 1f - 0.05f * i, rotationDegrees = 0f),
-                        trackIndex = i, zOrder = i,
-                    )
+                // ---- AVISOS de validade do material (vídeo curto / não 1080p30)
+                for (p in videoPaths.take(3)) {
+                    try {
+                        val h = VideoLayer.probeHeader(p)
+                        if (h.durationNanos in 1 until MIN_VIDEO_SECONDS * 1_000_000_000L) {
+                            warnings.add("TESTE NÃO VÁLIDO: ${File(p).name} tem " +
+                                "${h.durationNanos / 1_000_000_000L}s (<${MIN_VIDEO_SECONDS}s) — " +
+                                "repete em ciclo")
+                        }
+                        if (h.width != 1920 || h.height != 1080 ||
+                            h.fps.value < 29.0 || h.fps.value > 31.0) {
+                            warnings.add("TESTE NÃO VÁLIDO: ${File(p).name} é " +
+                                "${h.width}×${h.height}@${"%.1f".format(h.fps.value)}fps " +
+                                "(esperado 1080p30)")
+                        }
+                    } catch (t: Throwable) {
+                        warnings.add("sonda de ${File(p).name} falhou: ${t.message}")
+                    }
                 }
 
-                val g = RenderGraph(
-                    nodes = clips.mapIndexed { i, c -> RenderNode(c, i) },
-                    edges = clips.mapIndexed { i, c ->
-                        RenderEdge(i, -1, c.opacity, c.transform) },
-                    outputWidth = OUT_W, outputHeight = OUT_H, targetFps = FPS,
-                )
+                // timeline comum (3 clips, opacidades/transf diferentes)
+                val g = buildGraphFor(videoPaths)
                 graph = g
 
-                // ---- EGL REAL sobre a Surface do preview (correcção do ecrã preto)
+                // ---- EGL REAL sobre a Surface do preview
                 egl = EglCore()
                 eglSurface = egl!!.createWindowSurface(preview.holder.surface)
                 egl!!.makeCurrent(eglSurface!!)
 
                 // criar camadas com SurfaceTexture anexadas a ESTE contexto GL
-                val newLayers = clips.mapIndexed { i, c ->
-                    // SurfaceTexture(0) não pertence a nenhum contexto;
-                    // detachFromGLContext() sobre texName=0 lançaria — criamos
-                    // já desanexada via attachToGLContext no GlRenderer.
-                    val st = android.graphics.SurfaceTexture(0)
-                    st.setDefaultBufferSize(1920, 1080)
-                    st.detachFromGLContext()   // anexa de seguida no contexto do render
-                    val layer = VideoLayer(c, i, st)
-                    layer.prepare()
-                    layer
-                }
+                val newLayers = g.nodes.mapIndexed { i, n -> newLayer(n.clip, i) }
                 layers.clear()
                 layers.addAll(newLayers)
 
@@ -136,38 +197,41 @@ class BenchmarkController(private val activity: Activity) {
                 r.setup()
                 renderer = r
 
-                // validar decoders activos com um decode real por camada;
-                // fallback §11.3: 3 -> 2 -> 1 se um decoder falhar ao abrir
+                // validar decoders activos com decode REAL (repetir até frame)
                 val activeDecoders = tryActivateWithFallback(newLayers)
-                if (activeDecoders < 3) {
-                    fallbackApplied = "§11.3: $activeDecoders/3 descodificadores activos"
+                if (activeDecoders < newLayers.size) {
+                    fallbackApplied = "§11.3: $activeDecoders/${newLayers.size} descodificadores activos"
                     errors.add("fallback aplicado: $fallbackApplied")
                 }
+                if (activeDecoders == 0) {
+                    throw IllegalStateException("nenhum decoder activo — benchmark sem utilidade")
+                }
 
-                // relógio com ciclo de 5 min
+                // relógio com ciclo
                 val clock = CompositionClock(
-                    loopNanos = BENCH_SECONDS * 1_000_000_000L, speed = 1.0)
+                    loopNanos = seconds * 1_000_000_000L, speed = 1.0)
                 clock.play()
 
                 // loop de render conduzido pelo relógio a 30fps
                 var lastSampleWall = 0L
                 var lastFrameIdx = -1L
                 val benchStartWall = System.nanoTime()
-                val benchEndWallMs = System.currentTimeMillis() + BENCH_SECONDS * 1000L
+                val benchEndWallMs = System.currentTimeMillis() + seconds * 1000L
                 while (running.get() && System.currentTimeMillis() < benchEndWallMs) {
                     val t = clock.currentTimelineNanos()
                     val frameIdx = t / FRAME_NS
                     if (frameIdx != lastFrameIdx) {
                         lastFrameIdx = frameIdx
-                        // compor o frame t no preview (540p30)
+                        // compor o frame t no preview; viewport REAL da Surface
                         egl!!.makeCurrent(eglSurface!!)
-                        r.viewport(OUT_W, OUT_H)
+                        r.viewport(egl!!.surfaceWidth(eglSurface!!),
+                                   egl!!.surfaceHeight(eglSurface!!))
                         r.clear()
                         r.enableBlending()
                         for (layer in layers) {
                             if (!layer.isActive) continue
                             val target = t + layer.clip.sourceInNanos
-                            layer.decodeUntil(target)
+                            layer.decodeUntilLooped(target)
                             r.drawLayer(layer, layer.clip.opacity, layer.clip.transform)
                         }
                         egl!!.swapBuffers(eglSurface!!)
@@ -190,7 +254,7 @@ class BenchmarkController(private val activity: Activity) {
                         live.value = LiveMetrics(
                             state = RunState.RUNNING,
                             elapsedMs = now - startedAtMs,
-                            totalMs = BENCH_SECONDS * 1000L,
+                            totalMs = seconds * 1000L,
                             framesDelivered = framesDelivered,
                             framesDropped = framesDropped,
                             activeDecoders = layers.count { it.isActive },
@@ -207,13 +271,17 @@ class BenchmarkController(private val activity: Activity) {
                     if (sleepNs > 1_000_000L) Thread.sleep(sleepNs / 1_000_000L)
                 }
                 endedAtMs = System.currentTimeMillis()
-                live.value = live.value.copy(state = RunState.FINISHED)
+                // cancelado (botão/surface) vs fim natural do ciclo
+                live.value = live.value.copy(
+                    state = if (cancelRequested) RunState.CANCELLED else RunState.FINISHED)
                 val report = buildReport("preview")
                 saveReport(report)
             } catch (t: Throwable) {
                 errors.add("benchmark: ${t.message ?: t.javaClass.simpleName}")
                 android.util.Log.e("BenchCtl", "benchmark falhou", t)
-                live.value = LiveMetrics(state = RunState.FAILED, lastError = t.message)
+                live.value = live.value.copy(
+                    state = if (cancelRequested) RunState.CANCELLED else RunState.FAILED,
+                    lastError = t.message)
             } finally {
                 running.set(false)
                 layers.forEach { it.release() }
@@ -226,29 +294,14 @@ class BenchmarkController(private val activity: Activity) {
         }.start()
     }
 
-    /** Activa camadas com fallback progressivo (3 -> 2 -> 1).
-     *  Marca isActive=verdadeiro apenas quando o decoder entrega um frame. */
-    private fun tryActivateWithFallback(all: List<VideoLayer>): Int {
-        var active = 0
-        for (layer in all) {
-            try {
-                val status = layer.decodeUntil(0)
-                if (status is VideoLayer.DecodeStatus.Delivered ||
-                    status is VideoLayer.DecodeStatus.Dropped ||
-                    status is VideoLayer.DecodeStatus.Eos) {
-                    layer.markActive()
-                    active++
-                }
-            } catch (t: Throwable) {
-                errors.add("layer ${layer.slot}: decoder falhou ao abrir/produzir: ${t.message}")
-                break    // §11.3: parar ao primeiro falhanço
-            }
-        }
-        return active
+    fun stop() {
+        cancelRequested = true
+        running.set(false)
     }
-
-    fun stop() { running.set(false) }
     val isRunning: Boolean get() = running.get()
+
+    /** Avisos de validade do material (vídeo curto/não-1080p30) p/ UI/testes. */
+    val lastWarnings: List<String> get() = warnings.toList()
 
     // ------------------------------------------------------------- métricas
     private fun thermalStatusOf(status: Int): String = when (status) {
@@ -274,13 +327,23 @@ class BenchmarkController(private val activity: Activity) {
     }
 
     // -------------------------------------------------------------- export
-    fun runExport(): VideoExporter.ExportResult {
-        val g = graph ?: throw IllegalStateException("arranca o benchmark primeiro (grafo)")
+    /**
+     * M0-A.1 ronda 2: EXPORT INDEPENDENTE do benchmark — as camadas do
+     * benchmark são LIBERTADAS no fim da sessão; aqui criam-se camadas
+     * próprias (dentro do VideoExporter, no EGL do encoder) e FALHA se 0
+     * activas. Usa os vídeos indicados ou os da última sessão.
+     */
+    fun runExport(videoPaths: List<String>? = null): VideoExporter.ExportResult {
+        val paths = (videoPaths ?: lastVideoPaths).filter { File(it).exists() }
+        if (paths.isEmpty()) {
+            throw IllegalStateException("sem vídeos para exportar (importa/arranca primeiro)")
+        }
+        val g = buildGraphFor(paths)
+        graph = g
         val outDir = File(activity.filesDir, "exports").apply { mkdirs() }
         val out = File(outDir, "export_${ts()}.mp4")
         val exporter = VideoExporter(activity)
-        val res = exporter.export(g, layers.toList(), renderer ?: GlRenderer(g), out)
-        return res
+        return exporter.export(g, out)
     }
 
     // --------------------------------------------------------------- proxy
@@ -316,7 +379,7 @@ class BenchmarkController(private val activity: Activity) {
             memorySamples = samples.toList(),
             perLayer = perLayer,
             fallbackApplied = fallbackApplied,
-            notes = listOfNotNull(
+            notes = warnings + listOfNotNull(
                 "aparelho de referência não disponível — métricas de aparelho NÃO TESTADAS",
             ),
         )
@@ -379,6 +442,7 @@ class BenchmarkController(private val activity: Activity) {
         appendLine("  \"peakAndroidHeapKb\": ${r.session.peakAndroidHeapKb}, \"peakNativeHeapKb\": ${r.session.peakNativeHeapKb},")
         appendLine("  \"thermalStatus\": \"${r.session.thermalStatus}\",")
         appendLine("  \"errors\": [${r.session.errors.joinToString(",") { "\"$it\"" }}],")
+        appendLine("  \"warnings\": [${r.notes.joinToString(",") { "\"$it\"" }}],")
         appendLine("  \"fallbackApplied\": ${r.fallbackApplied?.let { "\"$it\"" } ?: "null"},")
         appendLine("  \"memorySamples\": [")
         appendLine(r.memorySamples.joinToString(",\n") { s ->

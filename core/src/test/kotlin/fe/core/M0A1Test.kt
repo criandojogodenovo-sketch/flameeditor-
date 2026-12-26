@@ -85,6 +85,30 @@ class HdrVfrM0A1Test {
     }
 
     @Test
+    fun `constantes Android de transfer mapeiam os rótulos certos`() {
+        // M0-A.1 fix: COLOR_TRANSFER_ST2084=6 (PQ), COLOR_TRANSFER_HLG=7,
+        // COLOR_TRANSFER_SDR_VIDEO=3 — antes 6/7 estavam trocados.
+        assertEquals("PQ", HdrInfo.fromMediaValues(6, null, null).colorTransfer)
+        assertEquals("HLG", HdrInfo.fromMediaValues(7, null, null).colorTransfer)
+        assertEquals("SDR", HdrInfo.fromMediaValues(3, null, null).colorTransfer)
+        assertEquals("UNSPECIFIED", HdrInfo.fromMediaValues(null, null, null).colorTransfer)
+        // só PQ/HLG são HDR
+        assertTrue(HdrInfo.fromMediaValues(6, null, null).isHdr)
+        assertTrue(HdrInfo.fromMediaValues(7, null, null).isHdr)
+        assertFalse(HdrInfo.fromMediaValues(3, null, null).isHdr)
+    }
+
+    @Test
+    fun `constantes Android de color range mapeiam os rótulos certos`() {
+        // M0-A.1 fix: COLOR_RANGE_FULL=1, COLOR_RANGE_LIMITED=2 — antes
+        // estavam trocados (1 dava LIMITED).
+        assertEquals("FULL", HdrInfo.fromMediaValues(null, 1, null).colorRange)
+        assertEquals("LIMITED", HdrInfo.fromMediaValues(null, 2, null).colorRange)
+        assertEquals("EXTENDED", HdrInfo.fromMediaValues(null, 3, null).colorRange)
+        assertEquals("UNSPECIFIED", HdrInfo.fromMediaValues(null, null, null).colorRange)
+    }
+
+    @Test
     fun `VFR exige evidencia de PTS com deltas irregulares`() {
         // CFR: 30 fps exacto (>=10 amostras)
         val cfrPts = (0L until 30L).map { it * 33_333_333L }
@@ -102,6 +126,27 @@ class HdrVfrM0A1Test {
         // poucas amostras: sem evidência suficiente
         val few = listOf(0L, 33_333_333L)
         assertEquals(VfrClassification.INSUFFICIENT, FrameTimestamps(few).classify())
+    }
+
+    @Test
+    fun `PTS fora de ordem de apresentação são ordenados antes dos deltas`() {
+        // M0-A.1 fix: o extractor devolve ordem de descodificação (B-frames
+        // reordenados); a mesma sequência CFR em ordem trocada tem de
+        // classificar CFR, não VFR.
+        val presentationOrder = (0L until 30L).map { it * 33_333_333L }
+        // ordem de descodificação típica: 0, 2, 1, 4, 3, 6, 5, ... (trocas locais)
+        val decodeOrder = presentationOrder.toMutableList()
+        var i = 1
+        while (i + 1 < decodeOrder.size) {
+            val tmp = decodeOrder[i]; decodeOrder[i] = decodeOrder[i + 1]; decodeOrder[i + 1] = tmp
+            i += 2
+        }
+        val ts = FrameTimestamps(decodeOrder)
+        assertEquals(presentationOrder, ts.presentationOrder)
+        assertEquals(VfrClassification.CFR_CONFIRMED, ts.classify())
+        assertTrue(ts.jitterNanos() <= 1_000_000L)
+        // fps medido continua 30 (e não estourado por deltas negativos/curtos)
+        assertTrue(Math.abs(ts.fpsEstimated() - 30.0) < 0.5)
     }
 
     @Test

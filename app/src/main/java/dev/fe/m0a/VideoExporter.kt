@@ -1,6 +1,7 @@
 package dev.fe.m0a
 
 import android.content.Context
+import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
@@ -9,23 +10,24 @@ import android.media.MediaMuxer
 import android.view.Surface
 import fe.core.Quality
 import fe.core.RenderGraph
+import fe.core.Transform2D
 import java.io.File
-import kotlin.math.abs
 
 /**
- * Exportador H.264 — USA O MESMO GRAFO de render do preview (RenderGraph +
- * VideoLayer + GlRenderer), mas a saída é a Surface do encoder MediaCodec
- * em vez do ecrã.
+ * Exportador H.264 — USA O MESMO GRAFO de render do preview (RenderGraph),
+ * mas com RECURSOS PRÓPRIOS: cria as suas camadas (VideoLayer), o seu
+ * EglCore (sobre a Surface de entrada do encoder) e o seu GlRenderer.
+ * A saída é a Surface do encoder MediaCodec em vez do ecrã.
  *
- * M0-A.1 (correcções):
- *  - drenagem completa do encoder com timeout real até EOS (antes: timeout 0
- *    no loop principal e saída prematura -> ficheiro truncado/muxer incompleto);
- *  - muxer stop/release em finally; verificação de existência/tamanho do ficheiro;
- *  - SSIM/PSNR agora compara FONTES INDEPENDENTES: frame de referência
- *    composto off-line (render GL -> PBO/lido de volta) vs frame
- *    correspondente descodificado do ficheiro exportado, no mesmo instante
- *    temporal (frame central), com reescalagem documentada para o mesmo
- *    tamanho e conversão luma (RGB -> ITU-R BT.601 luma).
+ * Correcções da auditoria M0-A.1 (ronda 2):
+ *  - EXPORT INDEPENDENTE: antes recebia as camadas/renderer do benchmark,
+ *    que são LIBERTADAS no fim da sessão (preview ficava preto/erro).
+ *    Agora as camadas são criadas aqui e o export FALHA se 0 activas;
+ *  - SSIM/PSNR SEM ImageReader RGBA (muitos decoders não entregam RGBA a
+ *    uma Surface ImageReader): o export é descodificado para SurfaceTexture
+ *    e lido com GL (glReadPixels) — o mesmo caminho da referência;
+ *  - material curto: decodeUntilLooped repete o material (ciclo) para
+ *    cobrir a duração da composição.
  */
 class VideoExporter(private val context: Context) {
 
@@ -41,12 +43,9 @@ class VideoExporter(private val context: Context) {
     /**
      * Exporta a composição [graph] para H.264 (540p30, ~6 Mbps — saída do
      * grafo; 1080p ficará para o editor completo M1).
-     * [renderer] já tem o mesmo setup do preview (mesmo grafo).
+     * Cria e liberta TODOS os recursos (camadas/EGL/renderer).
      */
-    fun export(graph: fe.core.RenderGraph,
-               layers: List<VideoLayer>,
-               renderer: GlRenderer,
-               outPath: File): ExportResult {
+    fun export(graph: RenderGraph, outPath: File): ExportResult {
         val w = graph.outputWidth
         val h = graph.outputHeight
         val fps = graph.targetFps
@@ -68,64 +67,95 @@ class VideoExporter(private val context: Context) {
 
         // 2) muxer MP4 (track é adicionado no OUTPUT_FORMAT_CHANGED)
         val muxer = MediaMuxer(outPath.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        val session = MuxerSession(muxer)
 
-        // 3) EGL para renderizar no inputSurface do encoder
-        val egl = EglCore()
-        val eglSurface = egl.createWindowSurface(inputSurface)
+        // 3) recursos PRÓPRIOS: EGL sobre a Surface do encoder + camadas
+        var egl: EglCore? = null
+        var eglSurface: android.opengl.EGLSurface? = null
+        val layers = mutableListOf<VideoLayer>()
+        var renderer: GlRenderer? = null
 
         var framesEncoded = 0L
         val totalFrames = duration * fps / 1_000_000_000L
         val bufferInfo = MediaCodec.BufferInfo()
         var encodeError: String? = null
+        var quality: Quality.Result? = null
+        var qualityDetail = ""
 
         try {
-            // 4) mesmo grafo: compor frame a frame (sem clock de muro — off-line)
+            egl = EglCore()
+            eglSurface = egl.createWindowSurface(inputSurface)
+            egl.makeCurrent(eglSurface!!)
+
+            for ((i, node) in graph.nodes.withIndex()) {
+                val st = SurfaceTexture(0)
+                st.setDefaultBufferSize(1920, 1080)
+                st.detachFromGLContext()
+                val layer = VideoLayer(node.clip, i, st)
+                layer.prepare()
+                layers.add(layer)
+            }
+            val r = GlRenderer(graph)
+            r.setup()
+            renderer = r
+
+            // activar camadas — FALHAR se 0 (nada para exportar)
+            val active = activateLayers(layers)
+            if (active == 0) {
+                throw IllegalStateException(
+                    "export: 0 camadas activas — nenhum decoder entregou frames")
+            }
+
+            // 4) compor frame a frame (sem clock de muro — off-line)
             for (frame in 0 until totalFrames) {
                 val t = frame * 1_000_000_000L / fps
-                egl.makeCurrent(eglSurface)
-                renderer.viewport(w, h)
-                renderer.clear()
-                renderer.enableBlending()
+                egl.makeCurrent(eglSurface!!)
+                r.viewport(w, h)
+                r.clear()
+                r.enableBlending()
                 for (layer in layers) {
                     if (!layer.isActive) continue
-                    layer.decodeUntil(t + layer.clip.sourceInNanos)
-                    renderer.drawLayer(layer, layer.clip.opacity, layer.clip.transform)
+                    layer.decodeUntilLooped(t + layer.clip.sourceInNanos)
+                    r.drawLayer(layer, layer.clip.opacity, layer.clip.transform)
                 }
-                egl.setPresentationTime(eglSurface, t)
-                egl.swapBuffers(eglSurface)
+                egl.setPresentationTime(eglSurface!!, t)
+                egl.swapBuffers(eglSurface!!)
                 framesEncoded++
 
                 // drenar o encoder (timeout real para não spin)
-                drainEncoder(encoder, muxer, bufferInfo, allowTimeout = true,
-                    onTrack = {
-                        if (muxerTrackIndex < 0) {
-                            muxerTrackIndex = muxer.addTrack(encoder.outputFormat)
-                            muxer.start()
-                        }
-                    },
+                drainEncoder(encoder, session, bufferInfo, allowTimeout = true,
                     onError = { encodeError = it })
             }
 
             encoder.signalEndOfInputStream()
             // drenar o resto até EOS (timeout 10s)
-            val eosReached = drainEncoder(encoder, muxer, bufferInfo, allowTimeout = true,
+            val eosReached = drainEncoder(encoder, session, bufferInfo, allowTimeout = true,
                 waitForEos = true, timeoutUs = 10_000_000L,
-                onTrack = {
-                    if (muxerTrackIndex < 0) {
-                        muxerTrackIndex = muxer.addTrack(encoder.outputFormat)
-                        muxer.start()
-                    }
-                },
                 onError = { encodeError = it })
 
             if (!eosReached) encodeError = "EOS do encoder não recebido em 10s"
+
+            // 5) comparação com fontes independentes (antes de libertar o EGL:
+            //    as SurfaceTexture das camadas estão anexadas a este contexto)
+            if (outPath.exists() && outPath.length() > 0L) {
+                try {
+                    val (q, d) = compareReferenceVsExport(
+                        outPath, layers, r, egl, eglSurface!!, graph)
+                    quality = q; qualityDetail = d
+                } catch (t: Throwable) {
+                    android.util.Log.w("VideoExporter", "qualidade: ${t.message}")
+                    qualityDetail = "comparação falhou: ${t.message}"
+                }
+            }
         } finally {
+            layers.forEach { it.release() }
+            try { renderer?.release() } catch (_: Exception) {}
             try { encoder.stop() } catch (_: Exception) {}
             try { encoder.release() } catch (_: Exception) {}
-            try { if (muxerTrackIndex >= 0) muxer.stop() } catch (_: Exception) {}
+            try { if (session.started) muxer.stop() } catch (_: Exception) {}
             try { muxer.release() } catch (_: Exception) {}
-            try { egl.releaseSurface(eglSurface) } catch (_: Exception) {}
-            try { egl.release() } catch (_: Exception) {}
+            try { eglSurface?.let { egl?.releaseSurface(it) } } catch (_: Exception) {}
+            try { egl?.release() } catch (_: Exception) {}
             try { inputSurface.release() } catch (_: Exception) {}
         }
 
@@ -134,27 +164,66 @@ class VideoExporter(private val context: Context) {
             throw IllegalStateException("export não produziu ficheiro: ${outPath}")
         }
 
-        // 5) comparação preview vs export com fontes independentes
-        val (quality, detail) = compareReferenceVsExport(outPath, layers, renderer, graph)
-
         encodeError?.let { throw IllegalStateException("encoder: $it") }
 
         return ExportResult(outPath.absolutePath, framesEncoded,
-            System.currentTimeMillis() - t0, quality, detail, outPath.length())
+            System.currentTimeMillis() - t0, quality, qualityDetail, outPath.length())
+    }
+
+    /** Activação com retry: cada camada tem de ENTREGAR um frame. */
+    private fun activateLayers(layers: List<VideoLayer>): Int {
+        var active = 0
+        for (layer in layers) {
+            try {
+                val st = layer.decodeFirstFrame(ACTIVATE_TIMEOUT_MS)
+                if (st is VideoLayer.DecodeStatus.Delivered ||
+                    st is VideoLayer.DecodeStatus.Dropped) {
+                    layer.markActive(); active++
+                }
+            } catch (t: Throwable) {
+                android.util.Log.w("VideoExporter",
+                    "layer ${layer.slot}: ${t.message}")
+            }
+        }
+        return active
+    }
+
+    companion object {
+        /** Timeout de activação por camada (igual ao benchmark). */
+        const val ACTIVATE_TIMEOUT_MS = 3_000L
+    }
+
+    /** Estado do muxer durante a drenagem do encoder. */
+    private class MuxerSession(val muxer: MediaMuxer) {
+        var track = -1
+        var started = false
+        fun onFormat(encoder: MediaCodec) {
+            if (!started) {
+                track = muxer.addTrack(encoder.outputFormat)
+                muxer.start()
+                started = true
+            }
+        }
+        fun write(encoder: MediaCodec, info: MediaCodec.BufferInfo, idx: Int) {
+            if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) return
+            if (info.size > 0 && started) {
+                val b = encoder.getOutputBuffer(idx)!!
+                b.position(info.offset); b.limit(info.offset + info.size)
+                muxer.writeSampleData(track, b, info)
+            }
+        }
     }
 
     /**
      * Drenagem do encoder: escreve amostras no muxer. Devolve true se EOS
-     * foi recebido (quando waitForEos). onTrack é chamado quando o formato
-     * de saída muda (necessário para addTrack).
+     * foi recebido (quando waitForEos).
      */
     private fun drainEncoder(encoder: MediaCodec,
-                             muxer: MediaMuxer,
+                             m: MuxerSession,
                              info: MediaCodec.BufferInfo,
                              allowTimeout: Boolean,
                              waitForEos: Boolean = false,
                              timeoutUs: Long = 10_000L,
-                             onTrack: (Int) -> Unit,
                              onError: (String) -> Unit): Boolean {
         val deadline = System.currentTimeMillis() + 10_000L
         while (true) {
@@ -167,18 +236,11 @@ class VideoExporter(private val context: Context) {
                     if (System.currentTimeMillis() > deadline) return false
                 }
                 idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    onTrack(idx)
+                    m.onFormat(encoder)
                     continue
                 }
                 idx >= 0 -> {
-                    val encBuf = encoder.getOutputBuffer(idx)!!
-                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-                        // csd: o muxer já injecta via outputFormat — ignorar
-                    } else if (info.size > 0) {
-                        encBuf.position(info.offset)
-                        encBuf.limit(info.offset + info.size)
-                        muxer.writeSampleData(muxerTrackIndex, encBuf, info)
-                    }
+                    m.write(encoder, info, idx)
                     encoder.releaseOutputBuffer(idx, false)
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                         return true
@@ -189,75 +251,69 @@ class VideoExporter(private val context: Context) {
         }
     }
 
-    private var muxerTrackIndex = -1
-
     /**
-     * Comparação com FONTES INDEPENDENTES (M0-A.1):
-     *  1. referência: frame composto off-line (mesmo grafo, mesmo instante)
-     *     lido de volta em RGBA via glReadPixels no mesmo contexto EGL;
-     *  2. export: frame correspondente do ficheiro exportado descodificado
-     *     via MediaCodec -> ImageReader;
-     *  3. ambos no instante central da composição; luma ITU-R BT.601;
-     *     mesma dimensão (a referência é renderizada no tamanho do export).
+     * Comparação com FONTES INDEPENDENTES:
+     *  1. referência: frame composto off-line (mesmas camadas/renderer, no
+     *     mesmo contexto EGL — pbuffer) lido com glReadPixels;
+     *  2. export: frame correspondente do FICHEIRO exportado descodificado
+     *     para SurfaceTexture e lido com GL (sem ImageReader RGBA — muitos
+     *     decoders não produzem RGBA numa Surface ImageReader);
+     *  3. ambos no instante central da composição; luma ITU-R BT.601.
      */
     private fun compareReferenceVsExport(exportPath: File,
                                          layers: List<VideoLayer>,
                                          renderer: GlRenderer,
-                                         graph: fe.core.RenderGraph): Pair<Quality.Result?, String> {
-        return try {
-            val w = graph.outputWidth
-            val h = graph.outputHeight
-            val fps = graph.targetFps
-            val duration = graph.nodes.maxOf { it.clip.timelineOutNanos }
-            val totalFrames = (duration * fps / 1_000_000_000L).coerceAtLeast(1L)
-            val midFrame = totalFrames / 2L
-            val t = midFrame * 1_000_000_000L / fps
+                                         egl: EglCore,
+                                         encEglSurface: android.opengl.EGLSurface,
+                                         graph: RenderGraph): Pair<Quality.Result?, String> {
+        val w = graph.outputWidth
+        val h = graph.outputHeight
+        val fps = graph.targetFps
+        val duration = graph.nodes.maxOf { it.clip.timelineOutNanos }
+        val totalFrames = (duration * fps / 1_000_000_000L).coerceAtLeast(1L)
+        val midFrame = totalFrames / 2L
+        val t = midFrame * 1_000_000_000L / fps
 
-            // ---- FONTE A: referência composta off-line (frame lido do GL) ----
-            val egl = EglCore()
-            val pbuf = egl.createPbufferSurface(w, h)
-            egl.makeCurrent(pbuf)
-            renderer.viewport(w, h)
-            renderer.clear()
-            renderer.enableBlending()
-            for (layer in layers) {
-                if (!layer.isActive) continue
-                layer.decodeUntil(t + layer.clip.sourceInNanos)
-                renderer.drawLayer(layer, layer.clip.opacity, layer.clip.transform)
-            }
-            val refRgba = glReadRgba(w, h)
-            egl.releaseSurface(pbuf)
-            egl.release()
-            if (refRgba == null) return Pair(null, "referência GL não pôde ser lida")
-
-            // ---- FONTE B: frame do export descodificado no mesmo instante ----
-            val expFrame = decodeFrameAt(exportPath, t) ?: return Pair(null, "frame do export não descodificado")
-            val (expRgba, expW, expH) = expFrame
-
-            // alinhar dimensões: reescalar a referência para o tamanho do export
-            // (export deve ter w×h do grafo; se diferir, reescala nearest documentada)
-            val refLuma = Quality.rgbToLuma(refRgba)
-            val expLuma = Quality.rgbToLuma(expRgba)
-            val a: IntArray; val b: IntArray
-            if (expW == w && expH == h) {
-                a = refLuma; b = expLuma
-            } else {
-                a = Quality.resampleNearest(refLuma, w, h, expW, expH)
-                b = expLuma
-            }
-            val res = Quality.compare(a, b)
-            val detail = "comparação independente @t=${t / 1_000_000}ms (frame $midFrame): " +
-                "referência GL ${w}x${h} vs export ${expW}x${expH}; " +
-                "luma BT.601; PSNR=%.2f dB SSIM=%.4f (SSIM2D=%.4f)".format(
-                    res.psnrDb, res.ssim, Quality.ssim2d(a, b, expW, expH))
-            Pair(res, detail)
-        } catch (t: Throwable) {
-            android.util.Log.w("VideoExporter", "qualidade: ${t.message}")
-            Pair(null, "comparação falhou: ${t.message}")
+        // ---- FONTE A: referência composta off-line (frame lido do GL) ----
+        val pbuf = egl.createPbufferSurface(w, h)
+        egl.makeCurrent(pbuf)
+        renderer.viewport(w, h)
+        renderer.clear()
+        renderer.enableBlending()
+        for (layer in layers) {
+            if (!layer.isActive) continue
+            layer.decodeUntilLooped(t + layer.clip.sourceInNanos)
+            renderer.drawLayer(layer, layer.clip.opacity, layer.clip.transform)
         }
+        val refRgba = glReadRgba(w, h)
+        egl.releaseSurface(pbuf)
+        egl.makeCurrent(encEglSurface)   // restaurar para limpeza consistente
+        if (refRgba == null) return Pair(null, "referência GL não pôde ser lida")
+
+        // ---- FONTE B: frame do export descodificado no mesmo instante ----
+        val expFrame = decodeFrameAt(exportPath, t) ?: return Pair(null, "frame do export não descodificado")
+        val (expRgba, expW, expH) = expFrame
+
+        // alinhar dimensões: reescalar a referência para o tamanho do export
+        // (export deve ter w×h do grafo; se diferir, reescala nearest documentada)
+        val refLuma = Quality.rgbToLuma(refRgba)
+        val expLuma = Quality.rgbToLuma(expRgba)
+        val a: IntArray; val b: IntArray
+        if (expW == w && expH == h) {
+            a = refLuma; b = expLuma
+        } else {
+            a = Quality.resampleNearest(refLuma, w, h, expW, expH)
+            b = expLuma
+        }
+        val res = Quality.compare(a, b)
+        val detail = "comparação independente @t=${t / 1_000_000}ms (frame $midFrame): " +
+            "referência GL ${w}x${h} vs export ${expW}x${expH}; " +
+            "luma BT.601; PSNR=%.2f dB SSIM=%.4f (SSIM2D=%.4f)".format(
+                res.psnrDb, res.ssim, Quality.ssim2d(a, b, expW, expH))
+        return Pair(res, detail)
     }
 
-    /** glReadPixels RGBA do framebuffer actual. */
+    /** glReadPixels RGBA do framebuffer actual (flip vertical incluído). */
     private fun glReadRgba(w: Int, h: Int): IntArray? {
         return try {
             val px = java.nio.ByteBuffer.allocateDirect(w * h * 4)
@@ -280,11 +336,20 @@ class VideoExporter(private val context: Context) {
     }
 
     /**
-     * Descodifica o frame do export mais próximo do instante tNanos e
-     * devolve (RGBA row-major, w, h). Fonte INDEPENDENTE da referência.
+     * Descodifica o frame de [path] no instante [tNanos] (o mais próximo,
+     * nunca à frente) e devolve (RGBA row-major, w, h). Fonte INDEPENDENTE
+     * da referência: MediaCodec -> SurfaceTexture -> GL -> glReadPixels
+     * (M0-A.1 ronda 2: SEM ImageReader RGBA — o decoder decide o formato
+     * da Surface; a leitura é sempre feita pelo lado GL).
+     * Público: usado pelo SSIM/PSNR e pelos testes instrumentados.
      */
-    private fun decodeFrameAt(path: File, tNanos: Long): Triple<IntArray, Int, Int>? {
+    fun decodeFrameAt(path: File, tNanos: Long): Triple<IntArray, Int, Int>? {
         val ex = MediaExtractor()
+        var egl: EglCore? = null
+        var codec: MediaCodec? = null
+        var fs: FrameSurface? = null
+        var renderer: GlRenderer? = null
+        var pbuf: android.opengl.EGLSurface? = null
         try {
             ex.setDataSource(path.absolutePath)
             var vTrack = -1
@@ -299,75 +364,98 @@ class VideoExporter(private val context: Context) {
             val w = fmt.getInteger(MediaFormat.KEY_WIDTH)
             val h = fmt.getInteger(MediaFormat.KEY_HEIGHT)
             ex.selectTrack(vTrack)
-            ex.seekTo(tNanos / 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            ex.seekTo(tNanos / 1000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
-            val codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
-            val imgReader = android.media.ImageReader.newInstance(w, h,
-                android.graphics.PixelFormat.RGBA_8888, 4)
-            codec.configure(fmt, imgReader.surface, null, 0)
+            egl = EglCore()
+            pbuf = egl.createPbufferSurface(w, h)
+            egl.makeCurrent(pbuf)
+
+            val st = SurfaceTexture(0)
+            st.setDefaultBufferSize(w, h)
+            st.detachFromGLContext()
+            fs = FrameSurface(st, 0)
+            renderer = GlRenderer()          // canvas = frame do export
+            renderer.canvas(w, h)
+            renderer.setup()
+
+            codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
+            codec.configure(fmt, Surface(st), null, 0)
             codec.start()
 
             val info = MediaCodec.BufferInfo()
-            var result: IntArray? = null
-            val deadline = System.currentTimeMillis() + 8_000L
             var fedEos = false
+            var result: IntArray? = null
+            val deadline = System.currentTimeMillis() + 10_000L
+            val halfFrame = 500_000_000L / 30L / 2   // metade de um frame @30fps
+
+            fun drawAndRead(): IntArray? {
+                if (!fs!!.awaitFrame(1_000L)) return null
+                renderer!!.viewport(w, h)
+                renderer!!.clear()
+                renderer!!.drawSurface(fs, 1f, Transform2D())
+                return glReadRgba(w, h)
+            }
+
             outer@ while (System.currentTimeMillis() < deadline) {
-                val inIdx = codec.dequeueInputBuffer(10_000)
-                if (inIdx >= 0 && !fedEos) {
-                    val buf = codec.getInputBuffer(inIdx)!!
-                    val sz = ex.readSampleData(buf, 0)
-                    if (sz < 0) {
-                        codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        fedEos = true
-                    } else {
-                        val pts = ex.sampleTime
-                        codec.queueInputBuffer(inIdx, 0, sz, pts, 0)
-                        if (pts * 1000L >= tNanos) {
-                            // não avançar mais: pretendemos o frame em/t antes de t
+                // alimentar o decoder
+                if (!fedEos) {
+                    val inIdx = codec.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        val buf = codec.getInputBuffer(inIdx)!!
+                        val sz = ex.readSampleData(buf, 0)
+                        if (sz < 0) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            fedEos = true
+                        } else {
+                            codec.queueInputBuffer(inIdx, 0, sz, ex.sampleTime, 0)
+                            ex.advance()
                         }
-                        ex.advance()
                     }
                 }
                 val outIdx = codec.dequeueOutputBuffer(info, 10_000)
-                when {
-                    outIdx >= 0 -> {
-                        if (info.size > 0 && info.presentationTimeUs * 1000L >= tNanos - 40_000_000L) {
+                if (outIdx >= 0) {
+                    val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                    val pts = info.presentationTimeUs * 1000L
+                    when {
+                        // frame à hora: renderizar, desenhar, ler
+                        pts >= tNanos - halfFrame && pts <= tNanos + halfFrame -> {
                             codec.releaseOutputBuffer(outIdx, true)
-                            val img = imgReader.acquireLatestImage()
-                            if (img != null) {
-                                result = imageToRgba(img, w, h)
-                                img.close()
-                                if (info.presentationTimeUs * 1000L >= tNanos) break@outer
+                            result = drawAndRead()
+                            break@outer
+                        }
+                        // ainda antes do instante: renderizar (fica na textura)
+                        pts < tNanos - halfFrame && !eos -> {
+                            codec.releaseOutputBuffer(outIdx, true)
+                        }
+                        // passou o instante: a textura tem o frame anterior
+                        else -> {
+                            if (fs.frameAvailable || fs.awaitFrame(500L)) {
+                                result = drawAndRead()
                             }
-                        } else {
-                            codec.releaseOutputBuffer(outIdx, false)
+                            if (!eos) codec.releaseOutputBuffer(outIdx, false)
+                            break@outer
                         }
                     }
-                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && fedEos -> break@outer
+                    if (eos) {
+                        // EOS sem frame na janela: desenhar o que ficou na textura
+                        if (fs.frameAvailable || fs.awaitFrame(500L)) result = drawAndRead()
+                        break@outer
+                    }
+                } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && fedEos) {
+                    if (fs.frameAvailable) result = drawAndRead()
+                    break@outer
                 }
             }
-            try { codec.stop() } catch (_: Exception) {}
-            try { codec.release() } catch (_: Exception) {}
-            imgReader.close()
             return result?.let { Triple(it, w, h) }
         } finally {
+            try { codec?.stop() } catch (_: Exception) {}
+            try { codec?.release() } catch (_: Exception) {}
+            try { renderer?.release() } catch (_: Exception) {}
+            try { fs?.surfaceTexture?.release() } catch (_: Exception) {}
+            try { pbuf?.let { egl?.releaseSurface(it) } } catch (_: Exception) {}
+            try { egl?.release() } catch (_: Exception) {}
             ex.release()
         }
-    }
-
-    private fun imageToRgba(img: android.media.Image, w: Int, h: Int): IntArray {
-        val plane = img.planes[0]
-        val buf = plane.buffer
-        val px = IntArray(w * h * 4)
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val k = (y * w + x) * 4
-                px[k] = buf.get(y * plane.rowStride + x * plane.pixelStride).toInt() and 0xFF
-                px[k + 1] = buf.get(y * plane.rowStride + x * plane.pixelStride + 1).toInt() and 0xFF
-                px[k + 2] = buf.get(y * plane.rowStride + x * plane.pixelStride + 2).toInt() and 0xFF
-                px[k + 3] = 255
-            }
-        }
-        return px
     }
 }

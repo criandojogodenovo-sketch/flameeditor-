@@ -82,3 +82,92 @@ jobs:
             core/build/reports/tests/
             app/build/reports/tests/
           retention-days: 14
+
+  # M0-A.1 ronda 2: PROVA — testes instrumentados da renderização em
+  # EMULADOR x86_64 com KVM (runner ubuntu-latest suporta virtualização).
+  # Cobre: 3 camadas entregam frames; preview não é preto (PixelCopy) e
+  # CANCELLED; export não é preto + SSIM/PSNR devolve valores; proxy gerado.
+  instrumented:
+    name: Instrumented tests (emulador KVM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      GRADLE_OPTS: "-Xmx3g"
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_AVD_HOME: /home/runner/.android/avd
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: KVM available
+        run: |
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::/dev/kvm não existe — emulador sem aceleração"
+            exit 1
+          fi
+          ls -l /dev/kvm
+
+      - name: Install emulator + system image (API 34 x86_64)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platform-tools" "emulator" "system-images;android-34;google_apis;x86_64" > /dev/null
+
+      - name: Create AVD
+        run: |
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
+            -n ci34 -k "system-images;android-34;google_apis;x86_64" \
+            -d pixel_6 --force
+
+      - name: Boot emulator (swiftshader GL p/ ES2 + MediaCodec SW)
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          nohup emulator -avd ci34 -no-window -gpu swiftshader_indirect -noaudio \
+            -no-boot-anim -no-snapshot -no-metrics -camera-back-none \
+            -memory 3072 -cores 2 > /tmp/emulator.log 2>&1 &
+          # arrancar adb e esperar o boot completo (até 10 min)
+          timeout 60 adb start-server
+          timeout 600 adb wait-for-device
+          timeout 600 adb shell 'while [ -z "$(getprop sys.boot_completed)" ]; do sleep 2; done; echo BOOTED'
+          adb shell input keyevent 82 || true
+          adb devices
+
+      - name: Gradle wrapper executable
+        run: chmod +x gradlew
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('*.gradle.kts', 'app/*.gradle.kts', 'core/*.gradle.kts') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      # PROVA: gera vídeos de teste no próprio emulador e valida os 5 pontos
+      - name: Instrumented tests (M0A1RenderInstrumentedTest)
+        run: |
+          ./gradlew :app:connectedDebugAndroidTest \
+            -Pandroid.testInstrumentationRunnerArguments.class=dev.fe.m0a.M0A1RenderInstrumentedTest \
+            --stacktrace
+
+      - name: Upload instrumented test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: instrumented-test-reports
+          path: |
+            app/build/outputs/androidTest-results/
+            app/build/reports/androidTests/
+            /tmp/emulator.log
+          retention-days: 14

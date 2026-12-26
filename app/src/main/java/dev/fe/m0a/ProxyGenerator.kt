@@ -25,13 +25,13 @@ import java.security.MessageDigest
  *    inválidas são reportadas e removíveis;
  *  - associação proxy<->vídeo original via sourcePath no registo;
  *  - validação de encoder H.264/decoder no dispositivo (codec existe);
- *  - transcodificação 540p REAL: decoder -> Surface do encoder com
- *    escalagem do próprio decoder (KEY_MAX_WIDTH/HEIGHT na configuração
- *    não é fiável em todos os codecs — usamos formato de saída 960x540
- *    do encoder e o decoder escala para a Surface por omissão do OMX);
- *    timestamps preservados via presentationTime do decoder;
- *  - encerramento correcto: EOS explícito, drenagem completa do encoder,
- *    muxer stop/release, EGL release em finally.
+ *  - transcodificação 540p REAL: decoder -> SurfaceTexture -> GL -> Surface
+ *    do encoder, com escalagem GL (aspect preservado) e PTS preservado via
+ *    eglPresentationTimeANDROID (M0-A.1 ronda 2: um único produtor na Surface
+ *    do encoder — antes o decoder e um EglCore competiam pela mesma Surface);
+ *  - encerramento correcto: signalEndOfInputStream() do encoder (não
+ *    encSurface.release()), drenagem completa, muxer stop/release, EGL
+ *    release em finally.
  */
 class ProxyGenerator(private val context: Context) {
 
@@ -81,8 +81,6 @@ class ProxyGenerator(private val context: Context) {
         val dstHEven = (spec.targetHeight / 2) * 2
         val dstWEven = ((srcW * dstHEven + srcH / 2) / srcH / 2) * 2
 
-        // decoder -> Surface do encoder (composição directa 1:1, sem GL extra)
-        val decoder = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
         val encoder = MediaCodec.createEncoderByType("video/avc")
         val encFormat = MediaFormat.createVideoFormat("video/avc", dstWEven, dstHEven).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT,
@@ -94,52 +92,93 @@ class ProxyGenerator(private val context: Context) {
         encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         val encSurface = encoder.createInputSurface()
         encoder.start()
-        decoder.configure(fmt, encSurface, null, 0)
-        decoder.start()
         ex.selectTrack(vTrack)
 
-        // EGL para ligar a Surface do encoder
-        val egl = EglCore()
-        val eglSurface = egl.createWindowSurface(encSurface)
+        // ---- M0-A.1 ronda 2: caminho GL com PTS ----
+        // O ÚNICO produtor da Surface do encoder é o contexto EGL (o decoder
+        // desenha para uma SurfaceTexture própria; o GL copia para o encoder
+        // com eglPresentationTimeANDROID). Antes: decoder ligado DIRECTAMENTE
+        // à Surface do encoder + um EglCore criado por cima da MESMA Surface
+        // (dois produtores — frames perdidos/pretos).
+        var egl: EglCore? = null
+        var eglSurface: android.opengl.EGLSurface? = null
+        var decoder: MediaCodec? = null
+        var fs: FrameSurface? = null
+        var renderer: GlRenderer? = null
 
         val muxer = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         var track = -1
         var started = false
         var frames = 0L
         try {
-            // decode: cada frame sai no decoder -> desenha no encoder (via surface)
+            egl = EglCore()
+            eglSurface = egl.createWindowSurface(encSurface)
+            egl.makeCurrent(eglSurface!!)
+
+            val st = android.graphics.SurfaceTexture(0)
+            st.setDefaultBufferSize(srcW, srcH)
+            st.detachFromGLContext()
+            fs = FrameSurface(st, 0)
+            renderer = GlRenderer()          // canvas = material original (aspect)
+            renderer!!.canvas(srcW, srcH)
+            renderer!!.setup()
+
+            decoder = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
+            decoder!!.configure(fmt, android.view.Surface(st), null, 0)
+            decoder!!.start()
+
+            // decode -> SurfaceTexture -> GL -> encoder (com PTS de cada frame)
             val info = MediaCodec.BufferInfo()
             var eos = false
             var inputEos = false
             val deadline = System.currentTimeMillis() + 300_000L
             while (!eos && System.currentTimeMillis() < deadline) {
-                val inIdx = decoder.dequeueInputBuffer(10_000)
-                if (inIdx >= 0 && !inputEos) {
-                    val buf = decoder.getInputBuffer(inIdx)!!
-                    val sz = ex.readSampleData(buf, 0)
-                    if (sz < 0) {
-                        decoder.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        inputEos = true
-                    } else {
-                        decoder.queueInputBuffer(inIdx, 0, sz, ex.sampleTime, 0)
-                        ex.advance()
+                if (!inputEos) {
+                    val inIdx = decoder!!.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        val buf = decoder!!.getInputBuffer(inIdx)!!
+                        val sz = ex.readSampleData(buf, 0)
+                        if (sz < 0) {
+                            decoder!!.queueInputBuffer(inIdx, 0, 0, 0,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputEos = true
+                        } else {
+                            decoder!!.queueInputBuffer(inIdx, 0, sz, ex.sampleTime, 0)
+                            ex.advance()
+                        }
                     }
                 }
-                when (val outIdx = decoder.dequeueOutputBuffer(info, 10_000)) {
+                when (val outIdx = decoder!!.dequeueOutputBuffer(info, 10_000)) {
                     MediaCodec.INFO_TRY_AGAIN_LATER -> {}
                     MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {}
                     else -> if (outIdx >= 0) {
-                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) eos = true
-                        // render=true: entrega o frame à Surface do encoder com o
-                        // PTS do decoder preservado (timestamps mantidos)
-                        decoder.releaseOutputBuffer(outIdx, true)
-                        if (info.size > 0) frames++
+                        val frameEos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                        val pts = info.presentationTimeUs * 1000L
+                        // render=true entrega o frame à SurfaceTexture…
+                        decoder!!.releaseOutputBuffer(outIdx, !frameEos)
+                        if (frameEos) {
+                            eos = true
+                        } else if (info.size > 0) {
+                            // …o GL consome-o e apresenta-o ao encoder COM O PTS
+                            if (fs.awaitFrame(1_000L)) {
+                                renderer!!.viewport(dstWEven, dstHEven)
+                                renderer!!.clear()
+                                renderer!!.drawSurface(fs, 1f,
+                                    fe.core.Transform2D())
+                                egl.setPresentationTime(eglSurface!!, pts)
+                                egl.swapBuffers(eglSurface!!)
+                                frames++
+                            }
+                        }
                     }
                 }
             }
 
-            // drenar encoder: EOS explícito via signalEndOfInputStream da Surface
-            encSurface.release()   // sinaliza fim do stream ao encoder
+            // M0-A.1 ronda 2: signalEndOfInputStream() sinaliza o fim do
+            // stream ao encoder — encSurface.release() NÃO sinaliza (deixava
+            // o encoder à espera e o proxy ficava incompleto/truncado).
+            encoder.signalEndOfInputStream()
+
             val drainDeadline = System.currentTimeMillis() + 10_000L
             var encEos = false
             while (!encEos && System.currentTimeMillis() < drainDeadline) {
@@ -163,19 +202,25 @@ class ProxyGenerator(private val context: Context) {
             if (!encEos) throw ProxyException("encoder EOS não recebido (proxy incompleto)")
             if (!started) throw ProxyException("muxer nunca arrancou (sem track)")
         } finally {
-            try { decoder.stop() } catch (_: Exception) {}
-            try { decoder.release() } catch (_: Exception) {}
+            try { decoder?.stop() } catch (_: Exception) {}
+            try { decoder?.release() } catch (_: Exception) {}
+            try { renderer?.release() } catch (_: Exception) {}
+            try { fs?.surfaceTexture?.release() } catch (_: Exception) {}
             try { encoder.stop() } catch (_: Exception) {}
             try { encoder.release() } catch (_: Exception) {}
             try { if (started) muxer.stop() } catch (_: Exception) {}
             try { muxer.release() } catch (_: Exception) {}
-            try { egl.releaseSurface(eglSurface) } catch (_: Exception) {}
-            try { egl.release() } catch (_: Exception) {}
+            try { eglSurface?.let { egl?.releaseSurface(it) } } catch (_: Exception) {}
+            try { egl?.release() } catch (_: Exception) {}
+            try { encSurface.release() } catch (_: Exception) {}
             ex.release()
         }
 
         if (!out.exists() || out.length() == 0L) {
             throw ProxyException("proxy não produzido: $out")
+        }
+        if (frames <= 0L) {
+            throw ProxyException("proxy sem frames ($out)")
         }
 
         val duration = if (fmt.containsKey(MediaFormat.KEY_DURATION))

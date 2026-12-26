@@ -164,12 +164,39 @@ class DiagnosticEngine(private val activity: Activity) {
         return s.lines().filter { it.isNotBlank() }
     }
 
+    /**
+     * M0-A.1 ronda 2: RESTAURO REAL — reimporta as URIs guardadas (a cache
+     * local pode ter sido limpa pelo sistema entre execuções; a permissão
+     * persistente permite re-copiar/re-sondar). Antes só registava um log.
+     */
     private suspend fun restoreSavedUris() = withContext(Dispatchers.IO) {
         val saved = savedUris()
         if (saved.isEmpty()) return@withContext
-        // só restaura se o ficheiro local em cache ainda existir (senão a
-        // permissão persistente permite re-copiar)
-        logEvent("arranque: ${saved.size} URI(s) de sessão anterior")
+        logEvent("arranque: ${saved.size} URI(s) de sessão anterior — a restaurar")
+        val restored = mutableListOf<Uri>()
+        for (s in saved.take(3)) {
+            try {
+                val u = Uri.parse(s)
+                // só restaura URIs com permissão de leitura persistida válida
+                val hasPermission = activity.contentResolver.persistedUriPermissions
+                    .any { it.uri == u && it.isReadPermission }
+                if (!hasPermission) {
+                    logEvent("restauro: sem permissão persistente para $s — ignorada")
+                    continue
+                }
+                restored.add(u)
+            } catch (t: Throwable) {
+                logEvent("restauro: URI inválida ($s): ${t.message}")
+            }
+        }
+        if (restored.isEmpty()) {
+            logEvent("restauro: nenhuma URI recuperável")
+            return@withContext
+        }
+        // reutiliza o caminho de importação (permissão + cópia local + probe)
+        importVideos(restored)
+        val ok = _state.value.videos.count { it.importState == ImportState.READY }
+        logEvent("restauro: $ok vídeo(s) reimportado(s) de sessão anterior")
     }
 
     // ------------------------------------------------------------ export
@@ -179,7 +206,13 @@ class DiagnosticEngine(private val activity: Activity) {
             exportResult = null)
         scope.launch(Dispatchers.IO) {
             try {
-                val res = withContext(Dispatchers.IO) { benchCtl.runExport() }
+                // M0-A.1 ronda 2: o export cria AS PRÓPRIAS camadas — passam-se
+                // os vídeos PRONTOS (não as camadas do benchmark, libertadas
+                // no fim da sessão).
+                val paths = _state.value.videos
+                    .filter { it.importState == ImportState.READY }
+                    .map { it.localPath }
+                val res = withContext(Dispatchers.IO) { benchCtl.runExport(paths) }
                 val txt = "ficheiro: ${res.outputPath}\n" +
                     "frames codificados: ${res.framesEncoded} em ${res.durationMs} ms\n" +
                     "tamanho: ${res.outputFileBytes / 1024} KB\n" +

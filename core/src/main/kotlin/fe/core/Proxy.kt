@@ -100,7 +100,14 @@ class ProxyIndex(private val records: MutableMap<String, ProxyRecord> = linkedMa
  */
 data class FrameTimestamps(val ptsNanos: List<Long>) {
     init { require(ptsNanos.size >= 2) { "precisa >=2 timestamps" } }
-    val deltas: List<Long> get() = ptsNanos.zipWithNext { a, b -> b - a }
+    /**
+     * PTS em ordem de apresentação. O extractor devolve as amostras em ordem
+     * de DESCODIFICAÇÃO (B-frames reordenados) — os deltas/fps só são válidos
+     * sobre a sequência ordenada (M0-A.1 fix: ordenar antes de calcular).
+     */
+    val presentationOrder: List<Long> get() = ptsNanos.sorted()
+    val deltas: List<Long>
+        get() = presentationOrder.zipWithNext { a, b -> b - a }
     fun isVfr(toleranceNanos: Long = 1_000_000L): Boolean {
         val d = deltas
         val first = d.first()
@@ -156,11 +163,19 @@ data class HdrInfo(
         }
 
     companion object {
+        /**
+         * Constantes Android (MediaFormat / MediaCodecInfo.CodecCapabilities):
+         * COLOR_TRANSFER_LINEAR=1, SDR_VIDEO=3, ST2084(PQ)=6, HLG=7;
+         * COLOR_RANGE_UNSPECIFIED=0, FULL=1, LIMITED=2, EXTENDED=3;
+         * COLOR_STANDARD_BT709=1, BT2020=6.
+         * (M0-A.1 fix: antes 6/7 e 1/2 estavam trocados — HDR e range eram
+         * classificados com o rótulo errado.)
+         */
         fun fromMediaValues(transfer: Int?, range: Int?, standard: Int?): HdrInfo {
             val t = when (transfer) {
-                7 -> "PQ"; 6 -> "HLG"; 3 -> "SDR"; else -> "UNSPECIFIED"
+                6 -> "PQ"; 7 -> "HLG"; 3 -> "SDR"; 1 -> "LINEAR"; else -> "UNSPECIFIED"
             }
-            val r = when (range) { 1 -> "LIMITED"; 2 -> "FULL"; else -> "UNSPECIFIED" }
+            val r = when (range) { 1 -> "FULL"; 2 -> "LIMITED"; 3 -> "EXTENDED"; else -> "UNSPECIFIED" }
             val s = when (standard) { 1 -> "BT709"; 6 -> "BT2020"; else -> "UNSPECIFIED" }
             return HdrInfo(t, r, s, t == "PQ" || t == "HLG")
         }
