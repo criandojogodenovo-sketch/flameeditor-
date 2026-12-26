@@ -124,18 +124,22 @@ jobs:
 
       - name: Create AVD
         run: |
-          # AVD criado no local por omissão (~/.android/avd) — NÃO definir
-          # ANDROID_AVD_HOME: o avdmanager e o emulator têm de ver o mesmo
-          # directório (na run anterior o emulator não encontrava o AVD).
           echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
             -n ci34 -k "system-images;android-34;google_apis;x86_64" \
             -d pixel_6 --force
-          "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" list avd | head -20
-          find "$HOME" -name "ci34.ini" 2>/dev/null | head -5
+          # O cmdline-tools moderno cria o AVD em ~/.config/.android/avd,
+          # mas o emulator procura em $ANDROID_AVD_HOME / ~/.android/avd.
+          # Localizar o .ini criado e exportar o directório CERTO para os
+          # passos seguintes (o emulator lê ANDROID_AVD_HOME em 1º lugar).
+          AVD_INI=$(find "$HOME" -name "ci34.ini" 2>/dev/null | head -1)
+          echo "AVD .ini em: $AVD_INI"
+          test -n "$AVD_INI"
+          echo "ANDROID_AVD_HOME=$(dirname "$AVD_INI")" >> "$GITHUB_ENV"
 
       - name: Boot emulator (swiftshader GL p/ ES2 + MediaCodec SW)
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME"
           emulator -list-avds
           nohup emulator -avd ci34 -no-window -gpu swiftshader_indirect -noaudio \
             -no-boot-anim -no-snapshot -no-metrics -camera-back-none \
