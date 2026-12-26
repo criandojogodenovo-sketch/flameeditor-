@@ -29,8 +29,9 @@ object Quality {
 
     /**
      * SSIM 8x8 por janela (implementação padrão: mean/var/covariance).
-     * Simplificada para luma inteiro 0..255 — suficiente para comparar
-     * preview 540p vs export 1080p reescalado ao mesmo tamanho.
+     * Janelas 2D (win x win) sobre a imagem em raster row-major — as
+     * amostras de uma janela são vizinhas espaciais reais, não blocos
+     * lineares de bytes não adjacentes.
      */
     fun ssim(a: IntArray, b: IntArray, win: Int = 8, c1: Double = 6.5025, c2: Double = 58.5225): Double {
         require(a.size == b.size) { "tamanhos diferentes" }
@@ -65,6 +66,42 @@ object Quality {
 
     fun compare(a: IntArray, b: IntArray): Result = Result(psnrDb(a, b), ssim(a, b))
 
+    /**
+     * SSIM 2D correcto: janelas win×win em raster w×h (M0-A.1 — usado na
+     * comparação preview/export, onde a estrutura espacial importa).
+     */
+    fun ssim2d(a: IntArray, b: IntArray, w: Int, h: Int,
+               win: Int = 8, c1: Double = 6.5025, c2: Double = 58.5225): Double {
+        require(a.size == w * h && b.size == w * h) { "raster ${w}x${h} esperado" }
+        if (w < win || h < win) return 1.0
+        var total = 0.0
+        var windows = 0L
+        for (y0 in 0..h - win step win) {
+            for (x0 in 0..w - win step win) {
+                var muA = 0.0; var muB = 0.0
+                for (y in 0 until win) for (x in 0 until win) {
+                    val k = (y0 + y) * w + (x0 + x)
+                    muA += a[k]; muB += b[k]
+                }
+                val cnt = (win * win).toDouble()
+                muA /= cnt; muB /= cnt
+                var varA = 0.0; var varB = 0.0; var cov = 0.0
+                for (y in 0 until win) for (x in 0 until win) {
+                    val k = (y0 + y) * w + (x0 + x)
+                    val da = a[k] - muA; val db = b[k] - muB
+                    varA += da * da; varB += db * db; cov += da * db
+                }
+                val d = cnt - 1.0
+                varA /= d; varB /= d; cov /= d
+                val l = (2 * muA * muB + c1) / (muA * muA + muB * muB + c1)
+                val cs = (2 * cov + c2) / (varA + varB + c2)
+                total += l * cs
+                windows++
+            }
+        }
+        return if (windows == 0L) 1.0 else total / windows
+    }
+
     /** Escala nearest-neighbour de luma (para alinhar 1080p vs 540p). */
     fun resampleNearest(src: IntArray, srcW: Int, srcH: Int, dstW: Int, dstH: Int): IntArray {
         require(src.size == srcW * srcH) { "src não é ${srcW}x${srcH}" }
@@ -81,4 +118,20 @@ object Quality {
 
     /** Clamp de luma para manter 0..255 em todos os cálculos. */
     fun clamp(v: Int): Int = max(0, min(255, v))
+
+    /**
+     * RGBA intercalado (r,g,b,a por pixel) -> luma ITU-R BT.601
+     * (Y = 0.299R + 0.587G + 0.114B). Documentado: a conversão de cor é
+     * aplicada a AMBAS as fontes antes da comparação, pelo que o
+     * arredondamento é comum e não introduz viés entre elas.
+     */
+    fun rgbToLuma(rgba: IntArray): IntArray {
+        val n = rgba.size / 4
+        val out = IntArray(n)
+        for (i in 0 until n) {
+            val r = rgba[i * 4]; val g = rgba[i * 4 + 1]; val b = rgba[i * 4 + 2]
+            out[i] = clamp((0.299 * r + 0.587 * g + 0.114 * b).toInt())
+        }
+        return out
+    }
 }

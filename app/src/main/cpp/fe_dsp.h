@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <cmath>
 #include <vector>
 #include <algorithm>
 #include <span>
@@ -50,6 +51,31 @@ inline std::vector<float> cut_samples(std::span<const float> pcm,
     out.insert(out.end(), pcm.begin(), pcm.begin() + start);
     out.insert(out.end(), pcm.begin() + end, pcm.end());
     return out;
+}
+
+
+/// Medição de RMS (M0-A.1): janela de energia com amplitude conhecida —
+/// usada para medir ganho real do DSP sem depender de amostra pontual
+/// (uma sinusoide 1kHz@48kHz cruza zero exactamente na amostra 12000).
+inline double measure_rms(std::span<const float> pcm) {
+    if (pcm.empty()) return 0.0;
+    double acc = 0.0;
+    for (float s : pcm) acc += static_cast<double>(s) * s;
+    return std::sqrt(acc / pcm.size());
+}
+
+/// Pico absoluto do buffer.
+inline float measure_peak(std::span<const float> pcm) {
+    float p = 0.0f;
+    for (float s : pcm) p = std::max(p, std::fabs(s));
+    return p;
+}
+
+/// Amostras saturadas em ±1.0 (clipping efectivo vs esperado).
+inline size_t clipped_samples(std::span<const float> pcm) {
+    size_t n = 0;
+    for (float s : pcm) if (s >= 0.999999f || s <= -0.999999f) ++n;
+    return n;
 }
 
 /// Medição de deriva A/V em ms (positivo = vídeo à frente do áudio).

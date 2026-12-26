@@ -1,38 +1,47 @@
 package dev.fe.m0a
 
+import android.graphics.SurfaceTexture
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
-import android.opengl.GLES30
 import android.opengl.Matrix
 import fe.core.RenderGraph
-import fe.core.RenderNode
 import fe.core.Transform2D
 
 /**
- * Compositor OpenGL ES 3.0: desenha as 3 camadas de vídeo como quads
+ * Compositor OpenGL ES 2.0: desenha as 3 camadas de vídeo como quads
  * texturizados com opacidade e transformação (o "grafo de render" do :core
  * materializado em Android). O mesmo grafo alimenta o export H.264
  * (composição para a Surface do encoder MediaCodec).
+ *
+ * M0-A.1 (correcções do ecrã preto):
+ *  - shader usa samplerExternalOES + texture matrix da SurfaceTexture
+ *    (obrigatório para decodificar para textura via MediaCodec);
+ *  - attachToGLContext é feito UMA vez por camada no contexto actual,
+ *    não a cada frame (a 2ª chamada lançava IllegalStateException);
+ *  - externalTex devolve o id GL real, não o slot;
+ *  - drawLayer usa blend premultiplied (ONE, ONE_MINUS_SRC_ALPHA).
  */
 class GlRenderer(private val graph: RenderGraph) {
 
     // ---------------------------------------------------------------- shaders
     private val vsSource = """
-        attribute vec4 aPos;          // unit quad,.xy
+        attribute vec4 aPos;          // unit quad 0..1
         attribute vec2 aTexCoord;
         uniform mat4 uMvp;            // camera ortográfica
-        uniform mat4 uLayer;           // transformação da camada
+        uniform mat4 uLayer;          // transformação da camada
+        uniform mat4 uStTex;          // SurfaceTexture matrix (OES)
         varying vec2 vTexCoord;
         void main() {
             vec4 world = uLayer * vec4(aPos.xy - 0.5, 0.0, 1.0); // centro no pivot
             gl_Position = uMvp * (world + vec4(0.5, 0.5, 0.0, 0.0));
-            vTexCoord = aTexCoord;
+            vTexCoord = (uStTex * vec4(aTexCoord, 0.0, 1.0)).xy;
         }
     """.trimIndent()
 
     private val fsSource = """
+        #extension GL_OES_EGL_image_external : require
         precision mediump float;
-        uniform sampler2D uTexture;
+        uniform samplerExternalOES uTexture;
         uniform float uOpacity;
         varying vec2 vTexCoord;
         void main() {
@@ -47,6 +56,7 @@ class GlRenderer(private val graph: RenderGraph) {
     private var uMvp = 0
     private var uLayer = 0
     private var uOpacity = 0
+    private var uStTex = 0
 
     // quad unit: 2 triângulos, coords de textura normais (OES external usa matrix)
     private val quadPos = floatArrayOf(
@@ -61,6 +71,13 @@ class GlRenderer(private val graph: RenderGraph) {
     private var quadPosBuf = 0
     private var quadUvBuf = 0
     private val mvp = FloatArray(16)
+    private val stMatrix = FloatArray(16)
+    private var glSetupComplete = false
+
+    // ------------------------------------------------------------ texturas OES
+    /** slot -> GL texture object name (uma textura externa por camada). */
+    private val externalTextures = HashMap<Int, Int>()
+    private val attachedSlots = HashSet<Int>()
 
     fun setup() {
         program = GlUtil.buildProgram(vsSource, fsSource)
@@ -69,6 +86,7 @@ class GlRenderer(private val graph: RenderGraph) {
         uMvp = GLES20.glGetUniformLocation(program, "uMvp")
         uLayer = GLES20.glGetUniformLocation(program, "uLayer")
         uOpacity = GLES20.glGetUniformLocation(program, "uOpacity")
+        uStTex = GLES20.glGetUniformLocation(program, "uStTex")
 
         quadPosBuf = GlUtil.newFloatBuffer(quadPos)
         quadUvBuf = GlUtil.newFloatBuffer(quadUv)
@@ -77,23 +95,41 @@ class GlRenderer(private val graph: RenderGraph) {
         glSetupComplete = true
     }
 
-    private var glSetupComplete = false
+    /**
+     * Anexa a SurfaceTexture da camada ao contexto GL actual (uma única
+     * vez) e devolve o nome da textura OES. Cria a textura se necessário.
+     */
+    private fun ensureAttached(layer: VideoLayer): Int {
+        val key = layer.slot
+        if (!attachedSlots.contains(key)) {
+            var tex = externalTextures[key]
+            if (tex == null) {
+                tex = GlUtil.createExternalOesTexture()
+                externalTextures[key] = tex
+            }
+            layer.surfaceTexture.attachToGLContext(tex)
+            attachedSlots.add(key)
+        }
+        return externalTextures[key]!!
+    }
 
-    /** Desenha a camada [layer] com [opacity] e [transform] num FBO/output. */
+    /** Desenha a camada [layer] com [opacity] e [transform] no target actual. */
     fun drawLayer(layer: VideoLayer, opacity: Float, transform: Transform2D) {
         if (!glSetupComplete) setup()
         GLES20.glUseProgram(program)
 
+        val tex = ensureAttached(layer)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        layer.surfaceTexture.attachToGLContext(externalTex(layer))
-        layer.surfaceTexture.updateTexImage()
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex)
+        GLES20.glUniform1i(uTextureSampler(), 0)
 
-        // mapear para o espaço do quad
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, currentExternalTex)
+        layer.surfaceTexture.updateTexImage()
+        layer.surfaceTexture.getTransformMatrix(stMatrix)
 
         val layerMat = transformMatrix(transform)
         GLES20.glUniformMatrix4fv(uLayer, 1, false, layerMat, 0)
         GLES20.glUniformMatrix4fv(uMvp, 1, false, mvp, 0)
+        GLES20.glUniformMatrix4fv(uStTex, 1, false, stMatrix, 0)
         GLES20.glUniform1f(uOpacity, opacity)
 
         GlUtil.bindAttrib(quadPosBuf, aPos, 2)
@@ -103,22 +139,12 @@ class GlRenderer(private val graph: RenderGraph) {
         GlUtil.unbindAttrib(aTexCoord)
     }
 
-    // ------------------------------------------------------------ texturas OES
-    private var nextTex = 0
-    private val externalTextures = HashMap<Int, Int>()
-
-    /** Cria (uma vez por camada) a textura externa e devolve o id lógico. */
-    private fun externalTex(layer: VideoLayer): Int {
-        val key = layer.slot
-        var tex = externalTextures[key]
-        if (tex == null) {
-            tex = GlUtil.createExternalOesTexture()
-            externalTextures[key] = tex
-        }
-        return key
+    private fun uTextureSampler(): Int {
+        // cached lookup; sampler uniform existe no fragment shader
+        if (samplerLoc == -2) samplerLoc = GLES20.glGetUniformLocation(program, "uTexture")
+        return samplerLoc
     }
-
-    private var currentExternalTex = 0
+    private var samplerLoc = -2
 
     // ------------------------------------------------------------- matrizes
     /** Converte Transform2D (translate/scale/rotate) em mat4 column-major. */
@@ -146,15 +172,21 @@ class GlRenderer(private val graph: RenderGraph) {
     }
 
     fun release() {
+        // texturas OES pertencem a quem criou as SurfaceTexture: aqui
+        // libertamos as nossas; detach de SurfaceTexture é feito no release
+        // da camada quando a textura ainda existe.
+        externalTextures.values.forEach { GlUtil.deleteTexture(it) }
+        externalTextures.clear()
+        attachedSlots.clear()
         if (program != 0) GLES20.glDeleteProgram(program)
         if (quadPosBuf != 0) GlUtil.deleteBuffer(quadPosBuf)
         if (quadUvBuf != 0) GlUtil.deleteBuffer(quadUvBuf)
-        externalTextures.values.forEach { GlUtil.deleteTexture(it) }
+        glSetupComplete = false
     }
 
-    /** blend on para opacidade multi-camada. */
+    /** blend premultiplied alpha (decoder OES devolve RGB premultiplicado). */
     fun enableBlending() {
         GLES20.glEnable(GLES20.GL_BLEND)
-        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
     }
 }

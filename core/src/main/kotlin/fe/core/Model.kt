@@ -98,7 +98,8 @@ data class Clip(
 
 enum class ClipKind { VIDEO, AUDIO }
 
-/** Cabeçalho de media já sondado (vídeo: w/h/fps/color/HDR; áudio: rate/ch). */
+/** Cabeçalho de media já sondado (vídeo: w/h/fps/color/HDR; áudio: rate/ch).
+ *  M0-A.1: campos de confiança/origem da classificação HDR e VFR. */
 data class MediaHeader(
     val path: String,
     val width: Int = 0,
@@ -112,8 +113,27 @@ data class MediaHeader(
     val channels: Int = 0,
     val audioPcm: Boolean = false,
     val durationNanos: Long = 0L,
+    val vfrClassification: VfrClassification = VfrClassification.INSUFFICIENT,
+    val vfrSamples: Int = 0,
+    val vfrJitterNanos: Long = -1L,
+    val hdrClassification: HdrClassification = HdrClassification.UNKNOWN,
+    val colorStandard: String = "UNSPECIFIED",
+    val fpsMeasuredFromPts: Boolean = false,
 ) {
     val isVideo: Boolean get() = width > 0 && height > 0
+    /** Rótulo humano da confiança VFR para o relatório/UI. */
+    val vfrLabel: String
+        get() = when (vfrClassification) {
+            VfrClassification.CFR_CONFIRMED -> "CFR (${vfrSamples} PTS)"
+            VfrClassification.VFR_CONFIRMED -> "VFR (${vfrSamples} PTS, jitter ${vfrJitterNanos / 1000L}µs)"
+            VfrClassification.INSUFFICIENT -> "sem evidência PTS"
+        }
+    val hdrLabel: String
+        get() = when (hdrClassification) {
+            HdrClassification.HDR_CONFIRMED -> "HDR ($colorTransfer/$colorStandard)"
+            HdrClassification.SDR_CONFIRMED -> "SDR confirmado ($colorTransfer)"
+            HdrClassification.UNKNOWN -> "desconhecido (transfer UNSPECIFIED)"
+        }
 }
 
 /**

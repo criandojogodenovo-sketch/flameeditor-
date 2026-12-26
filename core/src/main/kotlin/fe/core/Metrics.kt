@@ -35,6 +35,32 @@ data class AvDrift(
     val driftMs: Double,
 )
 
+/** Estado de execução visível na UI durante um benchmark/export (M0-A.1). */
+enum class RunState { IDLE, RUNNING, FINISHED, CANCELLED, FAILED }
+
+/**
+ * Métricas ao vivo para a interface de diagnóstico: actualizadas pelo
+ * render loop e lidas pela UI. Campos simples, thread-safe via copy.
+ */
+data class LiveMetrics(
+    val state: RunState = RunState.IDLE,
+    val elapsedMs: Long = 0L,
+    val totalMs: Long = 0L,
+    val framesDelivered: Long = 0L,
+    val framesDropped: Long = 0L,
+    val activeDecoders: Int = 0,
+    val configuredDecoders: Int = 0,
+    val androidHeapKb: Long = 0L,
+    val nativeHeapKb: Long = 0L,
+    val thermalStatus: String = "NONE",
+    val lastError: String? = null,
+) {
+    val progress: Float
+        get() = if (totalMs <= 0L) 0f else (elapsedMs.toFloat() / totalMs).coerceIn(0f, 1f)
+    val fpsObserved: Double
+        get() = if (elapsedMs <= 0L) 0.0 else framesDelivered * 1000.0 / elapsedMs
+}
+
 /** Relatório partilhável gerado pelo ecrã de benchmark. */
 data class BenchmarkReport(
     val deviceModel: String,

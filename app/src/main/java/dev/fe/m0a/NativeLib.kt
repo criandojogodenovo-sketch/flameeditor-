@@ -21,4 +21,12 @@ object NativeLib {
     external fun dspMix(a: FloatArray, b: FloatArray): FloatArray
     external fun dspCut(pcm: FloatArray, cutStart: Long, cutEnd: Long): FloatArray
     external fun dspAvDriftMs(audioPtsNs: Long, videoPtsNs: Long): Double
+
+    // ---- medições DSP (M0-A.1: janelas com amplitude conhecida) ----
+    /** RMS de um buffer (medição de ganho com janela de energia, não amostra pontual). */
+    external fun dspMeasureRms(pcm: FloatArray): Double
+    /** Pico absoluto do buffer (detecção de clipping inesperado). */
+    external fun dspMeasurePeak(pcm: FloatArray): Float
+    /** Contagem de amostras saturadas em ±1.0 num buffer. */
+    external fun dspClippedSamples(pcm: FloatArray): Long
 }

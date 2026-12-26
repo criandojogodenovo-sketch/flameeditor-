@@ -2,26 +2,37 @@ package dev.fe.m0a
 
 import android.app.Activity
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.os.Debug
-import android.os.Environment
 import android.os.PowerManager
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import fe.core.*
 import androidx.core.content.FileProvider
+import fe.core.*
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.abs
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * Controlador do benchmark M0-A: 3 camadas de vídeo 1080p30 compostas
  * em 540p30 com ciclo de 5 minutos. Regista métricas por segundo
  * (frames entregues/perdidos, descodificadores, memória, térmico, erros)
  * e produz um relatório partilhável (texto + JSON).
+ *
+ * M0-A.1 (correcções):
+ *  - contexto EGL REAL para a Surface do preview (antes: eglMakeCurrent
+ *    com EGL_NO_CONTEXT — nada era desenhado, daí o ecrã preto);
+ *  - render a 30fps conduzido pelo relógio (não spin a consumir CPU);
+ *  - métricas de frames lidas por diferença (antes acumulava frames já
+ *    contados em cada iteração -> números inflacionados);
+ *  - activeDecoders = instâncias que produziram >=1 frame (não camadas
+ *    configuradas);
+ *  - cancelável, sem execução duplicada, liberta recursos no fim;
+ *  - estado ao vivo (LiveMetrics) publicado para a UI.
  */
 class BenchmarkController(private val activity: Activity) {
 
@@ -31,22 +42,29 @@ class BenchmarkController(private val activity: Activity) {
         const val FPS = 30
         const val BENCH_SECONDS = 300
         const val MIN_VIDEO_SECONDS = 60
+        private const val FRAME_NS = NANO_PER_SEC / FPS   // 33,3ms
     }
 
-    private var running = false
+    private val running = AtomicBoolean(false)
     private var renderer: GlRenderer? = null
-    private var layers = mutableListOf<VideoLayer>()
+    private val layers = java.util.concurrent.CopyOnWriteArrayList<VideoLayer>()
     private var graph: RenderGraph? = null
+    private var previewSurfaceRef: SurfaceView? = null
 
     // métricas
     private val samples = mutableListOf<MemorySample>()
     private val errors = mutableListOf<String>()
     private var framesDelivered = 0L
     private var framesDropped = 0L
+    private var lastLayerDelivered = 0L
+    private var lastLayerDropped = 0L
     private var thermalStatus = "NONE"
     private var startedAtMs = 0L
     private var endedAtMs = 0L
     private var fallbackApplied: String? = null
+
+    /** Estado ao vivo para a UI de diagnóstico (M0-A.1). */
+    val live = MutableStateFlow(LiveMetrics())
 
     // ------------------------------------------------------------ surface GL
     val surfaceCallback = object : SurfaceHolder.Callback {
@@ -57,13 +75,15 @@ class BenchmarkController(private val activity: Activity) {
 
     // ---------------------------------------------------------------- start
     fun startWith(videoPaths: List<String>, preview: SurfaceView) {
-        if (running) return
-        running = true
+        if (!running.compareAndSet(false, true)) return   // impede duplicação
         startedAtMs = System.currentTimeMillis()
         samples.clear(); errors.clear()
         framesDelivered = 0; framesDropped = 0
+        lastLayerDelivered = 0; lastLayerDropped = 0
 
         Thread {
+            var egl: EglCore? = null
+            var eglSurface: android.opengl.EGLSurface? = null
             try {
                 val pm = activity.getSystemService(Activity.POWER_SERVICE) as PowerManager
                 val thermalL = pm::getCurrentThermalStatus
@@ -82,8 +102,6 @@ class BenchmarkController(private val activity: Activity) {
                         trackIndex = i, zOrder = i,
                     )
                 }
-                val timeline = Timeline(clips, 1920, 1080, FPS,
-                    durationNanos = MIN_VIDEO_SECONDS * 1_000_000_000L)
 
                 val g = RenderGraph(
                     nodes = clips.mapIndexed { i, c -> RenderNode(c, i) },
@@ -93,23 +111,37 @@ class BenchmarkController(private val activity: Activity) {
                 )
                 graph = g
 
-                // criar camadas (SurfaceTexture por camada) — no thread GL
-                preview.holder.surface.let { _ -> }
+                // ---- EGL REAL sobre a Surface do preview (correcção do ecrã preto)
+                egl = EglCore()
+                eglSurface = egl!!.createWindowSurface(preview.holder.surface)
+                egl!!.makeCurrent(eglSurface!!)
+
+                // criar camadas com SurfaceTexture anexadas a ESTE contexto GL
                 val newLayers = clips.mapIndexed { i, c ->
-                    val st = android.graphics.SurfaceTexture(i + 1).apply {
-                        setDefaultBufferSize(1920, 1080)
-                        detachFromGLContext()   // será anexado no contexto do render
-                    }
+                    // SurfaceTexture(0) não pertence a nenhum contexto;
+                    // detachFromGLContext() sobre texName=0 lançaria — criamos
+                    // já desanexada via attachToGLContext no GlRenderer.
+                    val st = android.graphics.SurfaceTexture(0)
+                    st.setDefaultBufferSize(1920, 1080)
+                    st.detachFromGLContext()   // anexa de seguida no contexto do render
                     val layer = VideoLayer(c, i, st)
                     layer.prepare()
                     layer
                 }
-                layers = newLayers.toMutableList()
+                layers.clear()
+                layers.addAll(newLayers)
 
-                // fallback §11.3: se não aguentar 3 descodificadores, reduz para 2/1
+                // renderer (anexa texturas OES ao contexto actual — o do preview)
+                val r = GlRenderer(g)
+                r.setup()
+                renderer = r
+
+                // validar decoders activos com um decode real por camada;
+                // fallback §11.3: 3 -> 2 -> 1 se um decoder falhar ao abrir
                 val activeDecoders = tryActivateWithFallback(newLayers)
                 if (activeDecoders < 3) {
                     fallbackApplied = "§11.3: $activeDecoders/3 descodificadores activos"
+                    errors.add("fallback aplicado: $fallbackApplied")
                 }
 
                 // relógio com ciclo de 5 min
@@ -117,76 +149,106 @@ class BenchmarkController(private val activity: Activity) {
                     loopNanos = BENCH_SECONDS * 1_000_000_000L, speed = 1.0)
                 clock.play()
 
-                val r = GlRenderer(g)
-                renderer = r
-
-                // loop de render no thread próprio (GL do preview)
-                android.opengl.EGL14.eglMakeCurrent( // garantir thread atual tem contexto
-                    android.opengl.EGL14.eglGetDisplay(android.opengl.EGL14.EGL_DEFAULT_DISPLAY),
-                    android.opengl.EGL14.EGL_NO_SURFACE, android.opengl.EGL14.EGL_NO_SURFACE,
-                    android.opengl.EGL14.EGL_NO_CONTEXT)
-
-                // para preview usamos o SurfaceView directamente via GLSurfaceView-like loop:
+                // loop de render conduzido pelo relógio a 30fps
                 var lastSampleWall = 0L
-                val benchEnd = System.currentTimeMillis() + BENCH_SECONDS * 1000L
-                var frameIdx = 0L
-                while (running && System.currentTimeMillis() < benchEnd) {
+                var lastFrameIdx = -1L
+                val benchStartWall = System.nanoTime()
+                val benchEndWallMs = System.currentTimeMillis() + BENCH_SECONDS * 1000L
+                while (running.get() && System.currentTimeMillis() < benchEndWallMs) {
                     val t = clock.currentTimelineNanos()
-                    // compor o frame t no preview (540p30)
-                    // (composição por camada)
-                    for (layer in layers) {
-                        val target = t + layer.clip.sourceInNanos
-                        layer.decodeUntil(target)
-                        framesDelivered += layer.framesDelivered
-                        framesDropped += layer.framesDropped
+                    val frameIdx = t / FRAME_NS
+                    if (frameIdx != lastFrameIdx) {
+                        lastFrameIdx = frameIdx
+                        // compor o frame t no preview (540p30)
+                        egl!!.makeCurrent(eglSurface!!)
+                        r.viewport(OUT_W, OUT_H)
+                        r.clear()
+                        r.enableBlending()
+                        for (layer in layers) {
+                            if (!layer.isActive) continue
+                            val target = t + layer.clip.sourceInNanos
+                            layer.decodeUntil(target)
+                            r.drawLayer(layer, layer.clip.opacity, layer.clip.transform)
+                        }
+                        egl!!.swapBuffers(eglSurface!!)
                     }
-                    // amostrar 1/s
+
+                    // métricas por diferença (não acumular frames já contados)
+                    val curDel = layers.sumOf { it.framesDelivered }
+                    val curDrop = layers.sumOf { it.framesDropped }
+                    framesDelivered += curDel - lastLayerDelivered
+                    framesDropped += curDrop - lastLayerDropped
+                    lastLayerDelivered = curDel
+                    lastLayerDropped = curDrop
+
+                    // amostrar 1/s e publicar estado ao vivo
                     val now = System.currentTimeMillis()
                     if (now - lastSampleWall >= 1000) {
                         lastSampleWall = now
                         thermalStatus = thermalStatusOf(thermalL())
                         samples.add(sample(now))
+                        live.value = LiveMetrics(
+                            state = RunState.RUNNING,
+                            elapsedMs = now - startedAtMs,
+                            totalMs = BENCH_SECONDS * 1000L,
+                            framesDelivered = framesDelivered,
+                            framesDropped = framesDropped,
+                            activeDecoders = layers.count { it.isActive },
+                            configuredDecoders = layers.size,
+                            androidHeapKb = samples.last().androidHeapKb,
+                            nativeHeapKb = samples.last().nativeHeapKb,
+                            thermalStatus = thermalStatus,
+                            lastError = errors.lastOrNull(),
+                        )
                     }
-                    frameIdx++
+                    // ritmo de 30fps sem ocupar a CPU em spin
+                    val targetWall = benchStartWall + (lastFrameIdx + 1) * FRAME_NS
+                    val sleepNs = targetWall - System.nanoTime()
+                    if (sleepNs > 1_000_000L) Thread.sleep(sleepNs / 1_000_000L)
                 }
                 endedAtMs = System.currentTimeMillis()
-                running = false
+                live.value = live.value.copy(state = RunState.FINISHED)
                 val report = buildReport("preview")
-                activity.runOnUiThread {
-                    (activity as? MainActivity)?.let { act ->
-                        // actualizar estado via reflexão simples do status TextView
-                    }
-                }
                 saveReport(report)
             } catch (t: Throwable) {
-                errors.add("benchmark: ${t.message}")
-                t.printStackTrace()
-                running = false
+                errors.add("benchmark: ${t.message ?: t.javaClass.simpleName}")
+                android.util.Log.e("BenchCtl", "benchmark falhou", t)
+                live.value = LiveMetrics(state = RunState.FAILED, lastError = t.message)
             } finally {
+                running.set(false)
                 layers.forEach { it.release() }
-                renderer?.release()
+                layers.clear()
+                try { renderer?.release() } catch (_: Exception) {}
+                renderer = null
+                try { eglSurface?.let { egl?.releaseSurface(it) } } catch (_: Exception) {}
+                try { egl?.release() } catch (_: Exception) {}
             }
         }.start()
     }
 
-    /** Activa camadas com fallback progressivo (3 -> 2 -> 1). */
+    /** Activa camadas com fallback progressivo (3 -> 2 -> 1).
+     *  Marca isActive=verdadeiro apenas quando o decoder entrega um frame. */
     private fun tryActivateWithFallback(all: List<VideoLayer>): Int {
-        // Em M0-A tentamos sempre 3; a detecção de falha real é feita no
-        // aparelho (C33): se MediaCodec falha ao abrir o 3.º, descarta camada.
         var active = 0
         for (layer in all) {
             try {
-                layer.decodeUntil(0)
-                active++
+                val status = layer.decodeUntil(0)
+                if (status is VideoLayer.DecodeStatus.Delivered ||
+                    status is VideoLayer.DecodeStatus.Dropped ||
+                    status is VideoLayer.DecodeStatus.Eos) {
+                    layer.markActive()
+                    active++
+                }
             } catch (t: Throwable) {
-                errors.add("layer ${layer.slot}: ${t.message}")
+                errors.add("layer ${layer.slot}: decoder falhou ao abrir/produzir: ${t.message}")
                 break    // §11.3: parar ao primeiro falhanço
             }
         }
         return active
     }
 
-    fun stop() { running = false }
+    fun stop() { running.set(false) }
+    val isRunning: Boolean get() = running.get()
 
     // ------------------------------------------------------------- métricas
     private fun thermalStatusOf(status: Int): String = when (status) {
@@ -234,7 +296,7 @@ class BenchmarkController(private val activity: Activity) {
             sessionStartWallMs = startedAtMs,
             framesDelivered = framesDelivered,
             framesDropped = framesDropped,
-            activeDecoders = layers.count { it.slot >= 0 },
+            activeDecoders = layers.count { it.isActive },
             peakAndroidHeapKb = samples.maxOfOrNull { it.androidHeapKb } ?: 0L,
             peakNativeHeapKb = samples.maxOfOrNull { it.nativeHeapKb } ?: 0L,
             thermalStatus = thermalStatus,
@@ -288,7 +350,7 @@ class BenchmarkController(private val activity: Activity) {
 
     // ----------------------------------------------------------- formatação
     private fun renderText(r: BenchmarkReport): String = buildString {
-        appendLine("== FlameEditor M0-A Benchmark ==")
+        appendLine("== FlameEditor M0-A.1 Benchmark ==")
         appendLine("aparelho: ${r.deviceModel} / ${r.androidVersion} / SOC ${r.soc}")
         appendLine("fase: preview 540p30, ciclo 5 min")
         appendLine("frames entregues: ${r.session.framesDelivered}")

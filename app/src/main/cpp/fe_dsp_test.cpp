@@ -66,6 +66,36 @@ int main() {
     CHECK(std::fabs(av_drift_ms(1'000'040'000LL, 1'000'000'000LL) + 0.04) < 1e-9,
           "drift negativo quando audio a frente");
 
+
+    // ---- medições (M0-A.1) ----
+    // RMS de sinusoide amplitude 0.5 em 1kHz@48kHz: esperado 0.5/sqrt(2)=0.3536
+    std::vector<float> sine(48000);
+    for (size_t i = 0; i < sine.size(); ++i)
+        sine[i] = 0.5f * std::sin(2.0 * M_PI * 1000.0 * i / 48000.0);
+    double rmsSine = measure_rms(sine);
+    CHECK(std::fabs(rmsSine - 0.5 / std::sqrt(2.0)) < 1e-3,
+          "RMS de sinusoide 0.5 ~ 0.3536");
+    // a amostra 12000 é um zero-crossing: RMS da janela nao é zero
+    CHECK(measure_rms({sine.begin() + 11900, sine.begin() + 12100}) > 0.3,
+          "RMS de janela no zero-crossing ainda mede energia");
+
+    // ganho medido por RMS: ganho 2x -> RMS dobra
+    std::vector<float> gained = sine;
+    apply_gain(gained, 2.0f);   // 0.5*2 = 1.0 -> satura tudo em 1.0? nao: 1.0 clamp
+    // (0.5*2=1.0 -> clamp: apenas pico satura; RMS~0.707)
+    CHECK(std::fabs(measure_peak(gained) - 1.0f) < 1e-6, "peak apos gain 2x = 1.0");
+    CHECK(clipped_samples(gained) > 400, "gain 2x satura amostras (esperado)");
+
+    std::vector<float> gainedSoft = sine;
+    apply_gain(gainedSoft, 0.5f);
+    double ratioRms = measure_rms(gainedSoft) / rmsSine;
+    CHECK(std::fabs(ratioRms - 0.5) < 1e-3, "ganho 0.5 medido por RMS");
+
+    std::vector<float> pk1 = {0.2f, -0.7f, 0.4f};
+    CHECK(measure_peak(pk1) == 0.7f, "peak absoluto correcto");
+    std::vector<float> pk2 = {0.5f, 1.0f, -1.0f, 0.3f};
+    CHECK(clipped_samples(pk2) == 2, "clipped conta +-1.0");
+
     printf(g_fail == 0 ? "DSP TESTS PASSED\n" : "DSP TESTS FAILED (%d)\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

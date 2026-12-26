@@ -91,4 +91,31 @@ Java_dev_fe_m0a_NativeLib_dspAvDriftMs(JNIEnv*, jobject,
                            static_cast<int64_t>(videoPtsNs));
 }
 
+
+// ---- medições DSP (M0-A.1) ----
+
+JNIEXPORT jdouble JNICALL
+Java_dev_fe_m0a_NativeLib_dspMeasureRms(JNIEnv* env, jobject, jfloatArray pcm) {
+    jsize n = env->GetArrayLength(pcm);
+    std::vector<float> buf(static_cast<size_t>(n));
+    env->GetFloatArrayRegion(pcm, 0, n, buf.data());
+    return fe::measure_rms(buf);
+}
+
+JNIEXPORT jfloat JNICALL
+Java_dev_fe_m0a_NativeLib_dspMeasurePeak(JNIEnv* env, jobject, jfloatArray pcm) {
+    jsize n = env->GetArrayLength(pcm);
+    std::vector<float> buf(static_cast<size_t>(n));
+    env->GetFloatArrayRegion(pcm, 0, n, buf.data());
+    return fe::measure_peak(buf);
+}
+
+JNIEXPORT jlong JNICALL
+Java_dev_fe_m0a_NativeLib_dspClippedSamples(JNIEnv* env, jobject, jfloatArray pcm) {
+    jsize n = env->GetArrayLength(pcm);
+    std::vector<float> buf(static_cast<size_t>(n));
+    env->GetFloatArrayRegion(pcm, 0, n, buf.data());
+    return static_cast<jlong>(fe::clipped_samples(buf));
+}
+
 } // extern "C"

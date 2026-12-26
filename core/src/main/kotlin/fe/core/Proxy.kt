@@ -37,6 +37,7 @@ class ProxyIndex(private val records: MutableMap<String, ProxyRecord> = linkedMa
     fun find(sourcePath: String): ProxyRecord? = records[sourcePath]
     fun all(): List<ProxyRecord> = records.values.toList()
     fun remove(sourcePath: String) { records.remove(sourcePath) }
+    fun size(): Int = records.size
 
     companion object {
         /** Serialização determinística (para testes e cache de disco). */
@@ -54,6 +55,40 @@ class ProxyIndex(private val records: MutableMap<String, ProxyRecord> = linkedMa
             }
             sb.append("}")
             return sb.toString()
+        }
+
+        /**
+         * Parse do formato emitido por [toJson] (M0-A.1: o índice tem de
+         * ser legível após reinício — devolve null se o texto estiver
+         * corrompido, nunca um índice silenciosamente vazio quando há
+         * dados válidos). Paths com aspas/newline não são suportados
+         * (limitação documentada do formato simples).
+         */
+        fun fromJson(text: String): ProxyIndex? {
+            if (!text.trim().startsWith("{")) return null
+            val idx = ProxyIndex()
+            val entryRe = Regex("\"([^\"]+)\":\\s*\\{([^{}]*)\\}")
+            var parsed = 0
+            for (m in entryRe.findAll(text)) {
+                val source = m.groupValues[1]
+                val body = m.groupValues[2]
+                fun str(k: String): String? =
+                    Regex("\"$k\":\"([^\"]*)\"").find(body)?.groupValues?.get(1)
+                fun num(k: String): Long? =
+                    Regex("\"$k\":(-?\\d+)").find(body)?.groupValues?.get(1)?.toLongOrNull()
+                val proxy = str("proxyPath") ?: continue
+                val gen = num("generatedAtMs") ?: continue
+                idx.put(ProxyRecord(
+                    ProxySpec(source, proxy),
+                    generatedAtMs = gen,
+                    durationNanos = num("durationNanos") ?: 0L,
+                    checksumSha256 = str("checksum") ?: "",
+                    frames = num("frames") ?: 0L,
+                ))
+                parsed++
+            }
+            // texto com estrutura mas sem entradas parseáveis = corrompido
+            return if (parsed == 0 && text.contains(":")) null else idx
         }
     }
 }
@@ -81,16 +116,45 @@ data class FrameTimestamps(val ptsNanos: List<Long>) {
         ((pts + cfrDeltaNanos / 2) / cfrDeltaNanos).coerceAtLeast(0L)
 }
 
+/** Classificação de CFR/VFR com base em evidência dos PTS (não nominal). */
+enum class VfrClassification { CFR_CONFIRMED, VFR_CONFIRMED, INSUFFICIENT }
+
+fun FrameTimestamps.classify(minSamples: Int = 10,
+                             toleranceNanos: Long = 1_000_000L): VfrClassification {
+    if (ptsNanos.size < minSamples) return VfrClassification.INSUFFICIENT
+    val med = medianDeltaNanos()
+    return if (deltas.any { kotlin.math.abs(it - med) > toleranceNanos })
+        VfrClassification.VFR_CONFIRMED else VfrClassification.CFR_CONFIRMED
+}
+
+/** Amplitude (max-min) dos deltas: jitter observado nos timestamps. */
+fun FrameTimestamps.jitterNanos(): Long {
+    val d = deltas
+    if (d.isEmpty()) return 0L
+    return (d.max() - d.min())
+}
+
 /**
  * Detecção de HDR a partir do formato reportado pelo extractor.
  * MediaFormat COLOR_TRANSFER_* / COLOR_RANGE_* mapeados aqui (sem Android).
+ * M0-A.1: distingue HDR confirmado / SDR confirmado / desconhecido —
+ * UNSPECIFIED NÃO é tratado como prova de SDR.
  */
+enum class HdrClassification { HDR_CONFIRMED, SDR_CONFIRMED, UNKNOWN }
+
 data class HdrInfo(
-    val colorTransfer: String,     // "PQ", "HLG", "SDR", ...
+    val colorTransfer: String,     // "PQ", "HLG", "SDR", "UNSPECIFIED", ...
     val colorRange: String,        // "LIMITED", "FULL", "UNSPECIFIED"
     val colorStandard: String,     // "BT2020", "BT709", "UNSPECIFIED"
     val isHdr: Boolean,
 ) {
+    val classification: HdrClassification
+        get() = when (colorTransfer) {
+            "PQ", "HLG" -> HdrClassification.HDR_CONFIRMED
+            "SDR" -> HdrClassification.SDR_CONFIRMED
+            else -> HdrClassification.UNKNOWN
+        }
+
     companion object {
         fun fromMediaValues(transfer: Int?, range: Int?, standard: Int?): HdrInfo {
             val t = when (transfer) {

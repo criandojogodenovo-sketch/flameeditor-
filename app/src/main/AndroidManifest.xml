@@ -4,7 +4,7 @@
     <application
         android:label="FE M0-A Benchmark"
         android:allowBackup="false"
-        android:theme="@style/Theme.AppCompat.NoActionBar"
+        android:theme="@android:style/Theme.Material.NoActionBar"
         android:usesCleartextTraffic="false">
 
         <!-- Ecrã único M0-A: benchmark + exportação + proxy + DSP (entradas por botões). -->
