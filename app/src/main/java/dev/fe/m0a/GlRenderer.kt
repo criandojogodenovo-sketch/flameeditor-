@@ -130,6 +130,16 @@ class GlRenderer(private val graph: RenderGraph? = null) {
         return externalTextures[slot]!!
     }
 
+    /**
+     * Anexa a SurfaceTexture ao contexto GL actual (idempotente) — p/ quem
+     * precisa de consumir frames (updateTexImage) ANTES do 1º draw
+     * (ex.: decodeFrameAt aquece frames sem desenhar).
+     */
+    fun attach(fs: FrameSurface) {
+        if (!glSetupComplete) setup()
+        ensureAttached(fs.surfaceTexture, fs.slot)
+    }
+
     /** Desenha uma camada (wrapper de drawSurface com o FrameSurface da camada). */
     fun drawLayer(layer: VideoLayer, opacity: Float, transform: Transform2D) {
         drawSurface(layer.frameSurface, opacity, transform)

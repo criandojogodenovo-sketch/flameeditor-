@@ -130,8 +130,8 @@ class M0A1RenderInstrumentedTest {
         return TestMedia.decodeFrameIndex(c[0], c[1], c[2])
     }
 
-    /** Índice de frame codificado na cor de um bitmap (banda central). -1 se ilegível. */
-    private fun frameIndexFromBitmap(bm: Bitmap): Int {
+    /** Média (r,g,b) no centro de um bitmap (banda central). */
+    private fun bitmapBandBCenter(bm: Bitmap): IntArray {
         val cx = bm.width / 2; val cy = bm.height / 2
         var r = 0; var g = 0; var b = 0; var n = 0
         for (dy in -6..6 step 3) for (dx in -6..6 step 3) {
@@ -140,7 +140,13 @@ class M0A1RenderInstrumentedTest {
             val p = bm.getPixel(x, y)
             r += (p shr 16) and 0xFF; g += (p shr 8) and 0xFF; b += p and 0xFF; n++
         }
-        return TestMedia.decodeFrameIndex(r / n, g / n, b / n)
+        return intArrayOf(r / n, g / n, b / n)
+    }
+
+    /** Índice de frame codificado na cor de um bitmap (banda central). -1 se ilegível. */
+    private fun frameIndexFromBitmap(bm: Bitmap): Int {
+        val c = bitmapBandBCenter(bm)
+        return TestMedia.decodeFrameIndex(c[0], c[1], c[2])
     }
 
     /** Grafo de UMA camada com transform identidade (fps do timeline 30). */
@@ -423,14 +429,18 @@ class M0A1RenderInstrumentedTest {
 
             val bm1 = pixelCopy(surfaceView)
             assertNotNull("PixelCopy #1 falhou", bm1)
-            val i1 = frameIndexFromBitmap(bm1!!)
-            assertTrue("frame #1 do preview ilegível (i=$i1)", i1 >= 0)
+            val c1 = bitmapBandBCenter(bm1!!)
+            val i1 = frameIndexFromBitmap(bm1)
+            assertTrue("frame #1 do preview ilegível (i=$i1 cor=(${c1[0]},${c1[1]},${c1[2]}))",
+                i1 >= 0)
 
             Thread.sleep(4_000)
             val bm2 = pixelCopy(surfaceView)
             assertNotNull("PixelCopy #2 falhou", bm2)
-            val i2 = frameIndexFromBitmap(bm2!!)
-            assertTrue("frame #2 do preview ilegível (i=$i2)", i2 >= 0)
+            val c2 = bitmapBandBCenter(bm2!!)
+            val i2 = frameIndexFromBitmap(bm2)
+            assertTrue("frame #2 do preview ilegível (i=$i2 cor=(${c2[0]},${c2[1]},${c2[2]}))",
+                i2 >= 0)
 
             // avanço observado vs esperado para Δ≈4 s @12,5 fps (~50 frames).
             // A verificação EXACTA de instante é feita no EXPORT (prova7,

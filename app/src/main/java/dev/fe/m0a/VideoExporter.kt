@@ -455,6 +455,13 @@ class VideoExporter(private val context: Context) {
             codec.configure(fmt, Surface(st), null, 0)
             codec.start()
 
+            // ANEXAR ANTES DE DESCODIFICAR: a fila da SurfaceTexture sem
+            // consumidor anexado ENCHE (~3-5 buffers) e o codec aplica
+            // backpressure — os releaseOutputBuffer(true) deixam de entregar
+            // e onFrameAvailable não dispara (run 52024196773: rendered=16
+            // arrived=1). O aquecimento consome (updateTexImage) cada frame.
+            renderer.attach(fs)
+
             val info = MediaCodec.BufferInfo()
             var fedEos = false
             var result: IntArray? = null
@@ -462,12 +469,20 @@ class VideoExporter(private val context: Context) {
             val halfFrame = 500_000_000L / 30L / 2   // metade de um frame @30fps
 
             // M0-A.1 ronda 2.1: contar as CHEGADAS — cada
-            // releaseOutputBuffer(idx, true) gera um onFrameAvailable; antes
-            // de desenhar esperamos que TODOS os frames libertados tenham
-            // chegado, garantindo que updateTexImage lacha o frame do
-            // instante pedido (e não um anterior em trânsito).
+            // releaseOutputBuffer(idx, true) gera exactamente um
+            // onFrameAvailable; antes de desenhar esperamos que TODOS os
+            // frames libertados tenham chegado, garantindo que updateTexImage
+            // lacha o frame do instante pedido.
             val arrBase = fs.framesArrived
             var rendered = 0L
+
+            /** Consome (latch) um frame aquecido — drena a BufferQueue. */
+            fun consumeWarmed(timeoutMs: Long = 300L) {
+                if (fs!!.awaitFrame(timeoutMs)) {
+                    fs.surfaceTexture.updateTexImage()
+                    fs.consume()
+                }
+            }
 
             fun drawAndRead(): IntArray? {
                 // todos os frames libertados já chegaram (garantido pelo
@@ -512,10 +527,12 @@ class VideoExporter(private val context: Context) {
                             if (awaitRendered()) result = drawAndRead()
                             break@outer
                         }
-                        // ainda antes do instante: renderizar (fica na textura)
+                        // ainda antes do instante: renderizar e CONSUMIR
+                        // (updateTexImage) — drena a fila, evita backpressure
                         pts < tNanos - halfFrame && !eos -> {
                             codec.releaseOutputBuffer(outIdx, true)
                             rendered++
+                            consumeWarmed()
                         }
                         // passou o instante: a textura tem o último frame aquecido
                         else -> {
