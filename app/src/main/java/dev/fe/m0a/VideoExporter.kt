@@ -144,6 +144,13 @@ class VideoExporter(private val context: Context) {
             // seeks do CICLO executados durante o encode (1 por passagem do
             // material) — capturado ANTES da comparação de qualidade
             seekCount = layers.sumOf { it.seekCount }
+            android.util.Log.i("VideoExporter", "export stats: frames=$framesEncoded " +
+                "seeks=$seekCount " + layers.joinToString {
+                    "L${it.slot}(durMs=${it.durationNanos / 1_000_000}," +
+                        "del=${it.framesDelivered},drop=${it.framesDropped}," +
+                        "lastPtsMs=${it.lastPtsNanos / 1_000_000}," +
+                        "eos=${it.isAtEos},held=${it.hasHeldFrame})"
+                })
 
             encoder.signalEndOfInputStream()
             // drenar o resto até EOS (timeout 10s)
@@ -503,6 +510,9 @@ class VideoExporter(private val context: Context) {
                     break@outer
                 }
             }
+            android.util.Log.i("VideoExporter",
+                "decodeFrameAt(${path.name}, tMs=${tNanos / 1_000_000}): " +
+                    "rendered=$rendered arrived=${fs.framesArrived} result=${result != null}")
             return result?.let { Triple(it, w, h) }
         } finally {
             try { codec?.stop() } catch (_: Exception) {}

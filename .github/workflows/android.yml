@@ -158,6 +158,11 @@ jobs:
           timeout 720 adb wait-for-device
           timeout 720 adb shell 'while [ -z "$(getprop sys.boot_completed)" ]; do sleep 2; done; echo BOOTED'
           adb shell input keyevent 82 || true
+          # manter o ecrã ACORDADO durante os testes — o screen-off destrói a
+          # surface do SurfaceView (run 52018852910: 'BufferQueue has been
+          # abandoned' -> eglSwapBuffers falhou a meio do prova6)
+          adb shell svc power stayon true || true
+          adb shell settings put system screen_off_timeout 7200000 || true
           adb devices
 
       - name: Gradle wrapper executable

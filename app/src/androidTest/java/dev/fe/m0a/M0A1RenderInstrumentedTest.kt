@@ -200,17 +200,29 @@ class M0A1RenderInstrumentedTest {
                 assertTrue("layer ${it.slot} sem frames entregues", it.framesDelivered > 0)
             }
 
-            // frames continuam a fluir durante ~2 s de targets crescentes
-            val deliveredAtStart = layers.sumOf { it.framesDelivered }
+            // frames continuam a fluir (janela ~6 s: decode SW de 1080p no
+            // emulador CI não sustenta 3×30 fps em tempo real — o invariant
+            // verificado é o ANTI-CONGELAMENTO, não o tempo real)
+            val startTotal = layers.sumOf { it.framesDelivered }
+            val startPerLayer = layers.map { it.framesDelivered }
             var target = 0L
             val t0 = System.currentTimeMillis()
-            while (System.currentTimeMillis() - t0 < 2_000L) {
+            while (System.currentTimeMillis() - t0 < 6_000L) {
                 for (l in layers) if (l.isActive) l.decodeUntilLooped(target)
                 target += 33_333_333L
                 Thread.sleep(33)
             }
-            assertTrue("frames deixaram de fluir",
-                layers.sumOf { it.framesDelivered } > deliveredAtStart + 30)
+            val flowTotal = layers.sumOf { it.framesDelivered } - startTotal
+            android.util.Log.i("M0A1Test", "prova1 fluxo 6s: total=+$flowTotal " +
+                layers.joinToString { "L${it.slot}(del=${it.framesDelivered}," +
+                    "lastPtsMs=${it.lastPtsNanos / 1_000_000},eos=${it.isAtEos}," +
+                    "held=${it.hasHeldFrame})" })
+            assertTrue("frames deixaram de fluir (+$flowTotal em 6 s)",
+                flowTotal > 30)
+            layers.forEachIndexed { i, l ->
+                assertTrue("camada ${l.slot} congelou (+${l.framesDelivered - startPerLayer[i]})",
+                    l.framesDelivered - startPerLayer[i] >= 4)
+            }
 
             // composição GL das 3 camadas não é preta
             for (l in layers) l.frameSurface.awaitFrame(2_000L)

@@ -203,6 +203,11 @@ class VideoLayer(
         val c = codec ?: return DecodeStatus.Eos
         val ex = extractor ?: return DecodeStatus.Eos
 
+        // 0) stream já esgotado (EOS consumido e nada retido): sair barato —
+        //    sem isto o pump do export gastava o deadline de 2 s por tick
+        //    depois do fim do material
+        if (outputEos && heldIdx < 0) return DecodeStatus.Eos
+
         // 1) frame retido: mostrar só quando o relógio alcança o seu PTS;
         //    enquanto isso, NÃO drenar (os próximos seriam ainda mais
         //    adiantados) nem alimentar o decoder.
