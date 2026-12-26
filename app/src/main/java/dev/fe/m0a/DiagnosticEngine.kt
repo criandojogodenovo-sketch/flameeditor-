@@ -75,7 +75,11 @@ class DiagnosticEngine(private val activity: Activity) {
     // (ex.: ActivityScenario em testes) e ContextWrapper de uma Activity
     // destruída lança NullPointerException no getSharedPreferences —
     // crash do processo inteiro (run 52016896414).
-    private val appContext: Context = activity.applicationContext
+    // GETTER (não val de constructor): o engine é campo da Activity e é
+    // instanciado ANTES do attachBaseContext — activity.applicationContext
+    // no constructor lançava NPE na instanciação da própria Activity
+    // (run 52018069893).
+    private val appContext: Context get() = activity.applicationContext
     private val benchCtl: BenchmarkController get() = (activity as? MainActivity)?.benchmarkCtl
         ?: BenchmarkController(activity)
 
