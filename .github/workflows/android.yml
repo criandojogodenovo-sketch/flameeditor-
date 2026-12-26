@@ -152,7 +152,7 @@ jobs:
           emulator -list-avds
           nohup emulator -avd ci34 -no-window -gpu swiftshader_indirect -noaudio \
             -no-boot-anim -no-snapshot -no-metrics \
-            -memory 3072 -cores 2 > /tmp/emulator.log 2>&1 &
+            -memory 3072 -cores 4 > /tmp/emulator.log 2>&1 &
           # arrancar adb e esperar o boot completo (até 12 min)
           timeout 60 adb start-server
           timeout 720 adb wait-for-device

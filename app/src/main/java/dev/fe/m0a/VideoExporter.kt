@@ -161,9 +161,20 @@ class VideoExporter(private val context: Context) {
 
             if (!eosReached) encodeError = "EOS do encoder não recebido em 10s"
 
+            // FINALIZAR o muxer ANTES da leitura de qualidade: sem stop(), o
+            // MP4 não tem moov (índice de tracks) — o decodeFrameAt lia um
+            // ficheiro não finalizado e via «sem track de vídeo»
+            // (run 52022612944: 'sem track' 3 s após 'export stats').
+            try {
+                if (session.started) muxer.stop()
+                session.started = false
+            } catch (t: Throwable) {
+                encodeError = "muxer.stop: ${t.message}"
+            }
+
             // 5) comparação com fontes independentes (antes de libertar o EGL:
             //    as SurfaceTexture das camadas estão anexadas a este contexto)
-            if (outPath.exists() && outPath.length() > 0L) {
+            if (outPath.exists() && outPath.length() > 0L && encodeError == null) {
                 try {
                     val (q, d) = compareReferenceVsExport(
                         outPath, layers, r, egl, eglSurface!!, graph)
@@ -401,18 +412,26 @@ class VideoExporter(private val context: Context) {
         var renderer: GlRenderer? = null
         var pbuf: android.opengl.EGLSurface? = null
         try {
-            ex.setDataSource(path.absolutePath)
+            // ronda 2.1: leitura transitória do ficheiro recém-escrito (parse
+            // sem track logo após o muxer.stop) — reintentar o scan
             var vTrack = -1
             var fmt: MediaFormat? = null
-            for (i in 0 until ex.trackCount) {
-                val f = ex.getTrackFormat(i)
-                if (f.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
-                    vTrack = i; fmt = f; break
+            for (attempt in 0 until 3) {
+                ex.setDataSource(path.absolutePath)
+                for (i in 0 until ex.trackCount) {
+                    val f = ex.getTrackFormat(i)
+                    if (f.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
+                        vTrack = i; fmt = f; break
+                    }
                 }
+                if (vTrack >= 0) break
+                android.util.Log.w("VideoExporter",
+                    "decodeFrameAt(${path.name}): sem track (tentativa ${attempt + 1})")
+                Thread.sleep(250)
             }
             if (vTrack < 0 || fmt == null) {
                 android.util.Log.w("VideoExporter",
-                    "decodeFrameAt(${path.name}): sem track de vídeo")
+                    "decodeFrameAt(${path.name}): sem track de vídeo após 3 tentativas")
                 return null
             }
             val w = fmt.getInteger(MediaFormat.KEY_WIDTH)

@@ -2,7 +2,7 @@ package dev.fe.m0a
 
 import android.graphics.SurfaceTexture
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 
 /**
  * SurfaceTexture com sinalização de frame disponível.
@@ -16,6 +16,10 @@ import android.os.Looper
  * um onFrameAvailable. Quem desenha pode assim esperar pelo N-ésimo frame
  * e ter a certeza de que updateTexImage lacha o frame ENTREGUE (e não um
  * anterior ainda em trânsito): ver VideoExporter/BenchmarkController.
+ *
+ * O listener corre numa HandlerThread PRÓPRIA — o main looper pode não
+ * estar a bombeirar (testes instrumentados sem Activity: run 52022612944
+ * — rendered=16 arrived=1, o listener nunca disparou).
  */
 class FrameSurface(val surfaceTexture: SurfaceTexture, val slot: Int) {
     @Volatile var frameAvailable: Boolean = false
@@ -26,7 +30,7 @@ class FrameSurface(val surfaceTexture: SurfaceTexture, val slot: Int) {
         surfaceTexture.setOnFrameAvailableListener({
             frameAvailable = true
             framesArrivedCount++
-        }, Handler(Looper.getMainLooper()))
+        }, Handler(arrivalThread.looper))
     }
 
     /** Nº total de frames que chegaram à BufferQueue. */
@@ -58,4 +62,12 @@ class FrameSurface(val surfaceTexture: SurfaceTexture, val slot: Int) {
 
     /** Marca o frame pendente como consumido (chamado após updateTexImage). */
     fun consume() { frameAvailable = false }
+
+    companion object {
+        /** Thread dedicada para os callbacks onFrameAvailable. */
+        private val arrivalThread = HandlerThread("FrameSurfaceArrivals").apply {
+            isDaemon = true
+            start()
+        }
+    }
 }
