@@ -109,9 +109,9 @@ object TestMedia {
             // saturadas desviam na ida-e-volta (184,8,8)->(184,0,10), o que
             // quebrava a leitura do nº de frame codificado em cor.
             setInteger(MediaFormat.KEY_COLOR_STANDARD,
-                MediaCodecInfo.CodecCapabilities.COLOR_STANDARD_BT709)
+                MediaFormat.COLOR_STANDARD_BT709)
             setInteger(MediaFormat.KEY_COLOR_RANGE,
-                MediaCodecInfo.CodecCapabilities.COLOR_RANGE_LIMITED)
+                MediaFormat.COLOR_RANGE_LIMITED)
         }
         val encoder = MediaCodec.createEncoderByType("video/avc")
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
