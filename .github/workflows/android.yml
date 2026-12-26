@@ -1,0 +1,80 @@
+name: android-m0a
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build APK + unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GRADLE_OPTS: "-Xmx3g"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Android SDK (prefab p/ Oboe)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platforms;android-35
+            build-tools;35.0.0
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('*.gradle.kts', 'app/*.gradle.kts', 'core/*.gradle.kts') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Gradle wrapper executable
+        run: chmod +x gradlew
+
+      # 1) testes unitários :core (Kotlin puro, sem Android)
+      - name: Core unit tests
+        run: ./gradlew :core:test --stacktrace
+
+      # 2) testes unitários do :app (JVM)
+      - name: App unit tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      # 3) APK debug (compila C++20 + Oboe + DSP)
+      - name: Build debug APK
+        run: ./gradlew :app:assembleDebug --stacktrace
+
+      # 4) testes PCM do DSP C++ (host, via ctest do CMake)
+      - name: DSP C++ PCM tests (host)
+        run: |
+          mkdir -p build-host && cd build-host
+          cmake -DFE_BUILD_TESTS=ON ../app/src/main/cpp
+          cmake --build . --target fe_dsp_test
+          ctest --output-on-failure
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            core/build/reports/tests/
+            app/build/reports/tests/
+          retention-days: 14
