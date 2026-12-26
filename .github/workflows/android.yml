@@ -95,7 +95,6 @@ jobs:
       GRADLE_OPTS: "-Xmx3g"
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-      ANDROID_AVD_HOME: /home/runner/.android/avd
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -125,20 +124,26 @@ jobs:
 
       - name: Create AVD
         run: |
+          # AVD criado no local por omissão (~/.android/avd) — NÃO definir
+          # ANDROID_AVD_HOME: o avdmanager e o emulator têm de ver o mesmo
+          # directório (na run anterior o emulator não encontrava o AVD).
           echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
             -n ci34 -k "system-images;android-34;google_apis;x86_64" \
             -d pixel_6 --force
+          "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" list avd | head -20
+          find "$HOME" -name "ci34.ini" 2>/dev/null | head -5
 
       - name: Boot emulator (swiftshader GL p/ ES2 + MediaCodec SW)
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          emulator -list-avds
           nohup emulator -avd ci34 -no-window -gpu swiftshader_indirect -noaudio \
             -no-boot-anim -no-snapshot -no-metrics -camera-back-none \
             -memory 3072 -cores 2 > /tmp/emulator.log 2>&1 &
-          # arrancar adb e esperar o boot completo (até 10 min)
+          # arrancar adb e esperar o boot completo (até 12 min)
           timeout 60 adb start-server
-          timeout 600 adb wait-for-device
-          timeout 600 adb shell 'while [ -z "$(getprop sys.boot_completed)" ]; do sleep 2; done; echo BOOTED'
+          timeout 720 adb wait-for-device
+          timeout 720 adb shell 'while [ -z "$(getprop sys.boot_completed)" ]; do sleep 2; done; echo BOOTED'
           adb shell input keyevent 82 || true
           adb devices
 
