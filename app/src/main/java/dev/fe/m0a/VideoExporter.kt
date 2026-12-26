@@ -61,6 +61,12 @@ class VideoExporter(private val context: Context) {
             setInteger(MediaFormat.KEY_BIT_RATE, 6_000_000)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            // ronda 2.1: padrão de cor explícito (round-trip consistente com
+            // o decoder — ver TestMedia)
+            setInteger(MediaFormat.KEY_COLOR_STANDARD,
+                MediaCodecInfo.CodecCapabilities.COLOR_STANDARD_BT709)
+            setInteger(MediaFormat.KEY_COLOR_RANGE,
+                MediaCodecInfo.CodecCapabilities.COLOR_RANGE_LIMITED)
         }
         val encoder = MediaCodec.createEncoderByType("video/avc")
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)

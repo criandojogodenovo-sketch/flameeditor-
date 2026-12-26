@@ -104,6 +104,14 @@ object TestMedia {
             setInteger(MediaFormat.KEY_BIT_RATE, 6_000_000)
             setInteger(MediaFormat.KEY_FRAME_RATE, Math.round(fps).toInt())
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            // ronda 2.1: padrão de cor EXPLÍCITO — sem isto o encoder usa um
+            // default e o decoder outro (BT.601 vs BT.709) e as cores
+            // saturadas desviam na ida-e-volta (184,8,8)->(184,0,10), o que
+            // quebrava a leitura do nº de frame codificado em cor.
+            setInteger(MediaFormat.KEY_COLOR_STANDARD,
+                MediaCodecInfo.CodecCapabilities.COLOR_STANDARD_BT709)
+            setInteger(MediaFormat.KEY_COLOR_RANGE,
+                MediaCodecInfo.CodecCapabilities.COLOR_RANGE_LIMITED)
         }
         val encoder = MediaCodec.createEncoderByType("video/avc")
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
