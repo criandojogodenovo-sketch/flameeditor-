@@ -7,6 +7,31 @@ on:
   workflow_dispatch:
 
 jobs:
+  # GUARDA (harness): falha o PR se testes/limiares existentes forem
+  # alterados ou apagados, ou se aparecer @Ignore. Acrescentar testes é
+  # permitido. Uma alteração justificada fica para o proprietário aprovar
+  # (label "guarda-aprovada" no PR — ver scripts/guard.py e
+  # docs/PROTEGER_MAIN.md).
+  guard:
+    name: guarda (testes e limiares intactos)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout (histórico completo)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Guarda dos testes/limiares
+        run: python3 scripts/guard.py
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   build:
     name: Build APK + unit tests
     runs-on: ubuntu-latest
